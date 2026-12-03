@@ -293,7 +293,9 @@ func (m *Machine) finishInstall(ctx context.Context, pending *state.PendingUpdat
 }
 
 // manifestOutcome은 매니페스트 조회 결과를 분류해, 호출자가 "더 이상 대상
-// 아님"(flow.md ⑤: 404/409/410)과 재시도할 만한 일시적 실패를 구분하게 한다.
+// 아님"(flow.md ⑤: 404/409/410, 일시 중지 409 CAMPAIGN_PAUSED 포함)과
+// 재시도할 만한 일시적 실패를 구분하게 한다. 일시 중지된 캠페인은 재개되면
+// 다음 체크인에서 다시 대상으로 내려온다.
 type manifestOutcome int
 
 const (
@@ -311,7 +313,7 @@ func (m *Machine) fetchManifest(ctx context.Context, campaignID int64) (otaclien
 	var apiErr *otaclient.APIError
 	if errors.As(err, &apiErr) {
 		switch apiErr.Code {
-		case otaclient.CodeCampaignNotFound, otaclient.CodeNotUpdateTarget, otaclient.CodeCampaignInactive:
+		case otaclient.CodeCampaignNotFound, otaclient.CodeNotUpdateTarget, otaclient.CodeCampaignInactive, otaclient.CodeCampaignPaused:
 			return otaclient.Manifest{}, manifestNotTarget, nil
 		}
 	}
