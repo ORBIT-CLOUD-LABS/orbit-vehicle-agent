@@ -458,6 +458,7 @@ func TestClient_GetManifest_Errors(t *testing.T) {
 		{name: "404 CAMPAIGN_NOT_FOUND", statusCode: http.StatusNotFound, code: otaclient.CodeCampaignNotFound, message: "캠페인을 찾을 수 없습니다."},
 		{name: "409 NOT_UPDATE_TARGET", statusCode: http.StatusConflict, code: otaclient.CodeNotUpdateTarget, message: "업데이트 대상 차량이 아닙니다."},
 		{name: "410 CAMPAIGN_INACTIVE", statusCode: http.StatusGone, code: otaclient.CodeCampaignInactive, message: "캠페인이 활성 상태가 아닙니다."},
+		{name: "409 CAMPAIGN_PAUSED", statusCode: http.StatusConflict, code: otaclient.CodeCampaignPaused, message: "캠페인이 일시 중지되었습니다."},
 	}
 
 	for _, tt := range tests {

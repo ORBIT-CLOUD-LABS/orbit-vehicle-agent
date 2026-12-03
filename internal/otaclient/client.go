@@ -28,6 +28,7 @@ const (
 	CodeCampaignNotFound     = "CAMPAIGN_NOT_FOUND"
 	CodeNotUpdateTarget      = "NOT_UPDATE_TARGET"
 	CodeCampaignInactive     = "CAMPAIGN_INACTIVE"
+	CodeCampaignPaused       = "CAMPAIGN_PAUSED"
 )
 
 // APIError는 OTA 서버의 오류 응답입니다. 호출자는 StatusCode 또는 Code를 기준으로 재등록, 다음 주기 재시도, 새 매니페스트 요청 등을 결정합니다.
@@ -156,7 +157,7 @@ type FallbackURL struct {
 }
 
 // GetManifest는 campaignID에 대한 다운로드 매니페스트를 가져옵니다.
-// 서버는 이 호출에서 대상 적격성을 다시 확인하므로, 호출자는 CodeNotUpdateTarget 및 CodeCampaignInactive를 "IDLE로 돌아가기"로 처리해야 하며 실패로 간주하지 않아야 합니다.
+// 서버는 이 호출에서 대상 적격성을 다시 확인하므로, 호출자는 CodeCampaignNotFound, CodeNotUpdateTarget, CodeCampaignInactive, CodeCampaignPaused를 "IDLE로 돌아가기"로 처리해야 하며 실패로 간주하지 않아야 합니다.
 func (c *Client) GetManifest(ctx context.Context, vehicleID string, campaignID int64, vehicleToken string) (Manifest, error) {
 	var resp Manifest
 	path := fmt.Sprintf("/api/v1/vehicles/%s/campaigns/%d/manifest", url.PathEscape(vehicleID), campaignID)
