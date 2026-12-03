@@ -75,6 +75,9 @@ func testRunEndToEnd(t *testing.T, acceptsSignature bool, mode config.LocationMo
 
 	mux.HandleFunc("POST /api/v1/vehicles/register", func(w http.ResponseWriter, r *http.Request) {
 		assert.Equal(t, "Bearer "+enrollKey, r.Header.Get("Authorization"))
+		var req otaclient.RegisterRequest
+		assert.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+		assert.Equal(t, "ulsan-1", req.Factory)
 		writeOTASuccess(t, w, http.StatusCreated, "CREATED", otaclient.RegisterResponse{VehicleToken: "tok-1"})
 	})
 
@@ -153,6 +156,7 @@ func testRunEndToEnd(t *testing.T, acceptsSignature bool, mode config.LocationMo
 	t.Setenv("VEHICLE_MODEL", "model-x")
 	t.Setenv("HW_VERSION", "hw-1")
 	t.Setenv("REGION", "kr")
+	t.Setenv("FACTORY", "ulsan-1")
 	t.Setenv("ENROLLMENT_KEY", enrollKey)
 	t.Setenv("OTA_SERVER_URL", otaServer.URL)
 	t.Setenv("CHECKIN_INTERVAL", "1")

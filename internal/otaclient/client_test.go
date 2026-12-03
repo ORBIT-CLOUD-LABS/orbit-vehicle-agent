@@ -48,9 +48,16 @@ func TestClient_Register_Success(t *testing.T) {
 				assert.Equal(t, http.MethodPost, r.Method)
 				assert.Equal(t, "Bearer enroll-key", r.Header.Get("Authorization"))
 
-				var body otaclient.RegisterRequest
+				var body map[string]any
 				assert.NoError(t, json.NewDecoder(r.Body).Decode(&body))
-				assert.Equal(t, "car-0001", body.VehicleID)
+				assert.Equal(t, map[string]any{
+					"vehicleId":      "car-0001",
+					"model":          "model-x",
+					"hwVersion":      "hw-2",
+					"region":         "kr",
+					"factory":        "ulsan-1",
+					"currentVersion": "1.0.0",
+				}, body)
 
 				writeAPIResponse(t, w, tt.statusCode, tt.code, tt.message, otaclient.RegisterResponse{VehicleToken: "token-abc"})
 			}))
@@ -62,6 +69,7 @@ func TestClient_Register_Success(t *testing.T) {
 				Model:          "model-x",
 				HWVersion:      "hw-2",
 				Region:         "kr",
+				Factory:        "ulsan-1",
 				CurrentVersion: "1.0.0",
 			})
 

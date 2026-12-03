@@ -64,6 +64,7 @@ type RegisterRequest struct {
 	Model          string `json:"model"`
 	HWVersion      string `json:"hwVersion"`
 	Region         string `json:"region"`
+	Factory        string `json:"factory"`
 	CurrentVersion string `json:"currentVersion"`
 }
 

@@ -61,6 +61,7 @@ type VehicleIdentity struct {
 	Model     string
 	HWVersion string
 	Region    string
+	Factory   string
 }
 
 // Machine은 차량 에이전트의 등록·체크인·업데이트 루프를 실행한다. 공개된
@@ -383,6 +384,7 @@ func (m *Machine) register(ctx context.Context) error {
 		Model:          m.identity.Model,
 		HWVersion:      m.identity.HWVersion,
 		Region:         m.identity.Region,
+		Factory:        m.identity.Factory,
 		CurrentVersion: m.snap.CurrentVersion,
 	})
 	if err != nil {
