@@ -91,6 +91,7 @@ func assemble(cfg config.Config, logger *zap.Logger, verifier machine.SignatureV
 		Model:     cfg.VehicleModel,
 		HWVersion: cfg.HWVersion,
 		Region:    cfg.Region,
+		Factory:   cfg.Factory,
 	}
 
 	opts := []machine.Option{machine.WithCheckInInterval(cfg.CheckInInterval)}

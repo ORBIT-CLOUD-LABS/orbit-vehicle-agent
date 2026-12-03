@@ -23,6 +23,7 @@ var testIdentity = machine.VehicleIdentity{
 	Model:     "model-x",
 	HWVersion: "hw1",
 	Region:    "kr",
+	Factory:   "ulsan-1",
 }
 
 // fastCheckIn은 nextCheckInSeconds가 0인 응답으로 체크인을 연달아 일으키는
@@ -71,8 +72,14 @@ func TestMachine_Run_RegistersThenLoopsCheckInsWithToken(t *testing.T) {
 	require.ErrorIs(t, err, context.Canceled)
 
 	require.Len(t, ota.registerCalls, 1)
-	assert.Equal(t, "v1", ota.registerCalls[0].VehicleID)
-	assert.Equal(t, "1.0.0", ota.registerCalls[0].CurrentVersion)
+	assert.Equal(t, otaclient.RegisterRequest{
+		VehicleID:      "v1",
+		Model:          "model-x",
+		HWVersion:      "hw1",
+		Region:         "kr",
+		Factory:        "ulsan-1",
+		CurrentVersion: "1.0.0",
+	}, ota.registerCalls[0])
 
 	require.GreaterOrEqual(t, len(ota.checkInCalls), 2)
 	for _, token := range ota.checkInTokens {
@@ -438,6 +445,7 @@ func TestMachine_Run_CheckInUnauthorized_ReregistersAndRetries(t *testing.T) {
 	require.ErrorIs(t, err, context.Canceled)
 
 	require.Len(t, ota.registerCalls, 2, "최초 등록 + 401 이후 재등록")
+	assert.Equal(t, "ulsan-1", ota.registerCalls[1].Factory, "재등록에도 생산 공장을 보내야 한다")
 	require.Len(t, ota.checkInTokens, 2)
 	assert.Equal(t, "tok-1", ota.checkInTokens[0])
 	assert.Equal(t, "tok-2", ota.checkInTokens[1])
