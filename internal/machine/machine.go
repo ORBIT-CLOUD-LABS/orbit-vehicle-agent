@@ -293,7 +293,8 @@ func (m *Machine) finishInstall(ctx context.Context, pending *state.PendingUpdat
 }
 
 // manifestOutcome은 매니페스트 조회 결과를 분류해, 호출자가 "더 이상 대상
-// 아님"(flow.md ⑤: 404/409/410)과 재시도할 만한 일시적 실패를 구분하게 한다.
+// 아님"(flow.md ⑤: 404/409/410, 일시 중지 409 CAMPAIGN_PAUSED 포함)과
+// 재시도할 만한 일시적 실패를 구분하게 한다.
 type manifestOutcome int
 
 const (
@@ -311,7 +312,7 @@ func (m *Machine) fetchManifest(ctx context.Context, campaignID int64) (otaclien
 	var apiErr *otaclient.APIError
 	if errors.As(err, &apiErr) {
 		switch apiErr.Code {
-		case otaclient.CodeCampaignNotFound, otaclient.CodeNotUpdateTarget, otaclient.CodeCampaignInactive:
+		case otaclient.CodeCampaignNotFound, otaclient.CodeNotUpdateTarget, otaclient.CodeCampaignInactive, otaclient.CodeCampaignPaused:
 			return otaclient.Manifest{}, manifestNotTarget, nil
 		}
 	}
@@ -355,9 +356,10 @@ func (m *Machine) recordSuccess(ctx context.Context, pending *state.PendingUpdat
 	m.save(ctx, next)
 }
 
-// backToIdle은 결과를 기록하지 않고 진행 중인 업데이트를 지운다. 차량이 더
-// 이상 대상이 아닌 경우에 쓴다 (flow.md ⑤: 404/409/410은 실패 결과 없이 바로
-// IDLE).
+// backToIdle은 결과를 기록하지 않고 진행 중인 업데이트를 지운다. 차량이 지금
+// 대상이 아닌 경우에 쓴다 (flow.md ⑤: 404/409/410은 실패 결과 없이 바로
+// IDLE). 일시 중지(409 CAMPAIGN_PAUSED)도 여기로 오며, 재개되면 같은 캠페인이
+// 다시 대상이 된다.
 func (m *Machine) backToIdle(ctx context.Context) {
 	next := m.snap
 	next.Status = state.StatusIdle

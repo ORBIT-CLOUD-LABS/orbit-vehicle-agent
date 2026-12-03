@@ -277,7 +277,8 @@ func TestMachine_Run_InstallFailure_RecordsInstallFailed(t *testing.T) {
 	assert.Equal(t, state.FailureInstallFailed, final.LastUpdate.FailureReason)
 }
 
-// MANIFEST-REQ-001: 매니페스트 404/409/410은 실패 결과 없이 IDLE로 돌아간다.
+// MANIFEST-REQ-001: 매니페스트 404/409/410과 일시 중지(409 CAMPAIGN_PAUSED)는
+// 실패 결과 없이 IDLE로 돌아간다.
 func TestMachine_Run_ManifestNotTarget_GoesIdleWithoutFailureResult(t *testing.T) {
 	tests := []struct {
 		name string
@@ -286,6 +287,7 @@ func TestMachine_Run_ManifestNotTarget_GoesIdleWithoutFailureResult(t *testing.T
 		{"campaign not found", otaclient.CodeCampaignNotFound},
 		{"not update target", otaclient.CodeNotUpdateTarget},
 		{"campaign inactive", otaclient.CodeCampaignInactive},
+		{"campaign paused", otaclient.CodeCampaignPaused},
 	}
 
 	for _, tt := range tests {
