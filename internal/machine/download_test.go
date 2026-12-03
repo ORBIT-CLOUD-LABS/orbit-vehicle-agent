@@ -247,6 +247,48 @@ func TestMachine_Run_DownloadEdgePolicy(t *testing.T) {
 	}
 }
 
+// MANIFEST-REQ-001: 다운로드 중 다시 받은 매니페스트가 일시 중지(409
+// CAMPAIGN_PAUSED)면 실패 결과 없이 IDLE로 돌아간다. 코드별 분류는
+// TestMachine_Run_ManifestNotTarget_GoesIdleWithoutFailureResult가 검증한다.
+func TestMachine_Run_ManifestRefreshPaused_GoesIdleWithoutFailureResult(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// URL이 이미 만료된 매니페스트로 시작해, Edge 요청 없이 바로 매니페스트를 다시 받게 한다.
+	expired := otaclient.Manifest{
+		CampaignID: 1, TargetVersion: "1.1.0", FileSize: 10, SHA256: "abc",
+		DownloadURL: "https://cdn.example/cmp-1", URLExpiresAt: time.Now().Add(-time.Hour),
+	}
+	ota := &fakeOTA{
+		registerResponses: []otaclient.RegisterResponse{{VehicleToken: "tok-1"}},
+		checkInResponses:  []otaclient.CheckInResponse{{UpdateTarget: true, CampaignID: 1}, {}},
+		manifestResponses: []otaclient.Manifest{expired, {}},
+		manifestErrs:      []error{nil, &otaclient.APIError{StatusCode: http.StatusConflict, Code: otaclient.CodeCampaignPaused}},
+		onCheckIn: func(call int) {
+			if call == 1 {
+				cancel()
+			}
+		},
+	}
+	dl := &fakeDownloader{}
+	inst := &fakeInstaller{}
+	store := &fakeStore{load: state.Snapshot{VehicleID: "v1", Status: state.StatusIdle, CurrentVersion: "1.0.0"}}
+	m := machine.New(ota, dl, inst, store, &fakeSignatureVerifier{}, nil, testIdentity, "enroll-key", fastCheckIn)
+
+	require.ErrorIs(t, runMachine(t, m, ctx, "1.0.0"), context.Canceled)
+
+	assert.Len(t, ota.manifestCalls, 2, "최초 요청 + 만료로 인한 재요청")
+	final, ok := store.lastSave()
+	require.True(t, ok)
+	assert.Equal(t, state.StatusIdle, final.Status)
+	assert.Nil(t, final.PendingUpdate)
+	assert.Nil(t, final.LastUpdate, "일시 중지는 실패 결과를 남기지 않아야 한다")
+	require.Len(t, ota.checkInCalls, 2)
+	assert.Nil(t, ota.checkInCalls[1].LastUpdate, "다음 체크인에 실패를 보고하지 않아야 한다")
+	assert.Empty(t, dl.calls)
+	assert.Empty(t, inst.calls)
+}
+
 type edgeRoundTripper func(*http.Request) (*http.Response, error)
 
 func (rt edgeRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
