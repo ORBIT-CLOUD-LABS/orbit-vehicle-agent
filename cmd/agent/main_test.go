@@ -153,6 +153,7 @@ func testRunEndToEnd(t *testing.T, acceptsSignature bool, mode config.LocationMo
 	t.Setenv("VEHICLE_MODEL", "model-x")
 	t.Setenv("HW_VERSION", "hw-1")
 	t.Setenv("REGION", "kr")
+	t.Setenv("FACTORY", "ulsan-1")
 	t.Setenv("ENROLLMENT_KEY", enrollKey)
 	t.Setenv("OTA_SERVER_URL", otaServer.URL)
 	t.Setenv("CHECKIN_INTERVAL", "1")

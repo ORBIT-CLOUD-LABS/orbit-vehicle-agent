@@ -17,6 +17,7 @@ func validEnv() map[string]string {
 		"VEHICLE_MODEL":    "model-x",
 		"HW_VERSION":       "hw-2",
 		"REGION":           "kr",
+		"FACTORY":          "ulsan-1",
 		"ENROLLMENT_KEY":   "enrollment-secret",
 		"OTA_SERVER_URL":   "https://ota.orbit.internal",
 		"CHECKIN_INTERVAL": "30",
@@ -40,6 +41,7 @@ func TestLoad_Valid(t *testing.T) {
 	assert.Equal(t, "model-x", cfg.VehicleModel)
 	assert.Equal(t, "hw-2", cfg.HWVersion)
 	assert.Equal(t, "kr", cfg.Region)
+	assert.Equal(t, "ulsan-1", cfg.Factory)
 	assert.Equal(t, "enrollment-secret", cfg.EnrollmentKey)
 	assert.Equal(t, "https://ota.orbit.internal", cfg.OTAServerURL)
 	assert.Equal(t, 30*time.Second, cfg.CheckInInterval)
@@ -54,6 +56,7 @@ func TestLoad_MissingRequiredValue(t *testing.T) {
 		"VEHICLE_MODEL",
 		"HW_VERSION",
 		"REGION",
+		"FACTORY",
 		"ENROLLMENT_KEY",
 		"OTA_SERVER_URL",
 		"CHECKIN_INTERVAL",

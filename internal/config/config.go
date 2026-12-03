@@ -34,6 +34,7 @@ type Config struct {
 	VehicleModel    string
 	HWVersion       string
 	Region          string
+	Factory         string
 	EnrollmentKey   string
 	OTAServerURL    string
 	CheckInInterval time.Duration
@@ -67,6 +68,11 @@ func Load(getenv func(string) string) (Config, error) {
 	}
 
 	region, err := requireEnv(getenv, "REGION")
+	if err != nil {
+		return Config{}, err
+	}
+
+	factory, err := requireEnv(getenv, "FACTORY")
 	if err != nil {
 		return Config{}, err
 	}
@@ -113,6 +119,7 @@ func Load(getenv func(string) string) (Config, error) {
 		VehicleModel:    vehicleModel,
 		HWVersion:       hwVersion,
 		Region:          region,
+		Factory:         factory,
 		EnrollmentKey:   enrollmentKey,
 		OTAServerURL:    otaServerURL,
 		CheckInInterval: checkInInterval,
