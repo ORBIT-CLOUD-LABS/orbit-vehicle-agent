@@ -12,13 +12,9 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"regexp"
+	"strconv"
 	"strings"
 )
-
-// campaignIDPattern은 로컬 파일 이름에 쓰이는 campaignID가 downloads
-// 디렉터리 밖을 가리키지 못하게 막는다.
-var campaignIDPattern = regexp.MustCompile(`^[A-Za-z0-9-]+$`)
 
 // ErrManifestExpired는 CDN이 서명된 다운로드 URL을 거부했을 때 반환된다
 // (DOWNLOAD-REQ-001: HTTP 403 서명 불일치, 410 URL 만료).
@@ -50,10 +46,29 @@ func (e *Error) Unwrap() error {
 	return e.Err
 }
 
+// HTTPError는 CDN이 반환한 실패 응답의 HTTP 상태 코드를 담는다.
+type HTTPError struct {
+	StatusCode int
+	cause      error
+}
+
+func (e *HTTPError) Error() string {
+	message := fmt.Sprintf("cdn returned http %d", e.StatusCode)
+	if e.cause != nil {
+		return message + ": " + e.cause.Error()
+	}
+	return message
+}
+
+func (e *HTTPError) Unwrap() error {
+	return e.cause
+}
+
 // Result는 다운로드와 검증을 마친 펌웨어 이미지 정보다.
 type Result struct {
-	Path string
-	Size int64
+	Path   string
+	Size   int64
+	SHA256 string
 }
 
 // Downloader는 서명된 CDN URL에서 펌웨어 이미지를 DataDir/downloads로 스트리밍해 받는다.
@@ -74,21 +89,21 @@ func New(dataDir string, httpClient *http.Client) *Downloader {
 // Path는 campaignID의 다운로드가 완료되면 저장되는(또는 저장될) 로컬 경로를
 // 반환한다. 재시작 후 복구하는 호출자가 Download가 이미 다 받아 둔 펌웨어를
 // 다시 받지 않고 찾을 때 쓴다.
-func (d *Downloader) Path(campaignID string) string {
-	return filepath.Join(d.dataDir, "downloads", campaignID+".bin")
+func (d *Downloader) Path(campaignID int64) string {
+	return filepath.Join(d.dataDir, "downloads", strconv.FormatInt(campaignID, 10)+".bin")
 }
 
 // Download는 downloadURL을 받아 파일 전체를 메모리에 올리지 않고
 // <dataDir>/downloads/<campaignID>.bin에 쓴 뒤, 쓴 크기를 fileSize와,
 // SHA-256 다이제스트를 expectedSHA256(hex)과 비교해 검증한다.
 //
-// HTTP 403/410 응답이면 ErrManifestExpired를 반환한다(호출자는 매니페스트를
-// 새로 받아 다시 시도한다). 그 밖의 실패(연결 오류, HTTP 404/502/504, 크기
-// 불일치, 해시 불일치)는 호출자가 분기할 수 있도록 FailureReason을 담은
-// *Error로 반환한다.
-func (d *Downloader) Download(ctx context.Context, campaignID, downloadURL string, fileSize int64, expectedSHA256 string) (Result, error) {
-	if !campaignIDPattern.MatchString(campaignID) {
-		return Result{}, fmt.Errorf("campaign id %q: must contain only letters, digits, or hyphens", campaignID)
+// 실패한 HTTP 응답은 errors.As로 *HTTPError를 확인할 수 있다. 403/410
+// 응답은 errors.Is로 ErrManifestExpired도 확인할 수 있다. 다른 HTTP 응답
+// 오류와 연결 오류, 크기 및 해시 불일치는 FailureReason을 담은 *Error로
+// 반환한다. 연결 오류와 타임아웃의 원본 오류는 래핑 체인에 남는다.
+func (d *Downloader) Download(ctx context.Context, campaignID int64, downloadURL string, fileSize int64, expectedSHA256 string) (Result, error) {
+	if campaignID <= 0 {
+		return Result{}, fmt.Errorf("campaign id %d: must be positive", campaignID)
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, downloadURL, nil)
@@ -111,9 +126,9 @@ func (d *Downloader) Download(ctx context.Context, campaignID, downloadURL strin
 			io.Closer
 		}{io.LimitReader(resp.Body, fileSize+1), resp.Body}
 	case http.StatusForbidden, http.StatusGone:
-		return Result{}, ErrManifestExpired
+		return Result{}, &HTTPError{StatusCode: resp.StatusCode, cause: ErrManifestExpired}
 	default:
-		return Result{}, &Error{Reason: FailureDownloadFailed, Err: fmt.Errorf("cdn returned http %d", resp.StatusCode)}
+		return Result{}, &Error{Reason: FailureDownloadFailed, Err: &HTTPError{StatusCode: resp.StatusCode}}
 	}
 
 	path := d.Path(campaignID)
@@ -144,7 +159,7 @@ func (d *Downloader) Download(ctx context.Context, campaignID, downloadURL strin
 		return Result{}, fmt.Errorf("rename downloaded file: %w", err)
 	}
 
-	return Result{Path: path, Size: written}, nil
+	return Result{Path: path, Size: written, SHA256: actualSHA256}, nil
 }
 
 // writeAndHash는 src를 tmpPath에 새 파일로 스트리밍해 쓰면서 SHA-256

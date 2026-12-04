@@ -8,6 +8,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/ORBIT-CLOUD-LABS/orbit-vehicle-agent/internal/config"
+	"github.com/ORBIT-CLOUD-LABS/orbit-vehicle-agent/internal/location"
 )
 
 func validEnv() map[string]string {
@@ -16,6 +17,7 @@ func validEnv() map[string]string {
 		"VEHICLE_MODEL":    "model-x",
 		"HW_VERSION":       "hw-2",
 		"REGION":           "kr",
+		"FACTORY":          "ulsan-1",
 		"ENROLLMENT_KEY":   "enrollment-secret",
 		"OTA_SERVER_URL":   "https://ota.orbit.internal",
 		"CHECKIN_INTERVAL": "30",
@@ -39,6 +41,7 @@ func TestLoad_Valid(t *testing.T) {
 	assert.Equal(t, "model-x", cfg.VehicleModel)
 	assert.Equal(t, "hw-2", cfg.HWVersion)
 	assert.Equal(t, "kr", cfg.Region)
+	assert.Equal(t, "ulsan-1", cfg.Factory)
 	assert.Equal(t, "enrollment-secret", cfg.EnrollmentKey)
 	assert.Equal(t, "https://ota.orbit.internal", cfg.OTAServerURL)
 	assert.Equal(t, 30*time.Second, cfg.CheckInInterval)
@@ -53,6 +56,7 @@ func TestLoad_MissingRequiredValue(t *testing.T) {
 		"VEHICLE_MODEL",
 		"HW_VERSION",
 		"REGION",
+		"FACTORY",
 		"ENROLLMENT_KEY",
 		"OTA_SERVER_URL",
 		"CHECKIN_INTERVAL",
@@ -147,6 +151,89 @@ func TestLoad_InvalidCheckInInterval(t *testing.T) {
 			_, err := config.Load(getenvFunc(env))
 
 			require.Error(t, err)
+		})
+	}
+}
+
+func TestLoad_Location(t *testing.T) {
+	tests := []struct {
+		name      string
+		latitude  string
+		longitude string
+		want      *location.Coordinates
+		wantError string
+	}{
+		{name: "미설정"},
+		{name: "고정 위치", latitude: "37.5665", longitude: "126.978", want: &location.Coordinates{Latitude: 37.5665, Longitude: 126.978}},
+		{name: "좌표가 모두 0", latitude: "0", longitude: "0", want: &location.Coordinates{}},
+		{name: "최솟값", latitude: "-90", longitude: "-180", want: &location.Coordinates{Latitude: -90, Longitude: -180}},
+		{name: "최댓값", latitude: "90", longitude: "180", want: &location.Coordinates{Latitude: 90, Longitude: 180}},
+		{name: "위도 누락", longitude: "0", wantError: "LATITUDE and LONGITUDE"},
+		{name: "경도 누락", latitude: "0", wantError: "LATITUDE and LONGITUDE"},
+		{name: "위도 범위 초과", latitude: "90.01", longitude: "0", wantError: "LATITUDE"},
+		{name: "경도 범위 초과", latitude: "0", longitude: "-180.01", wantError: "LONGITUDE"},
+		{name: "숫자 아님", latitude: "0", longitude: "abc", wantError: "LONGITUDE"},
+		{name: "NaN", latitude: "NaN", longitude: "0", wantError: "LATITUDE"},
+		{name: "무한대", latitude: "0", longitude: "+Inf", wantError: "LONGITUDE"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			env := validEnv()
+			env["LATITUDE"] = tt.latitude
+			env["LONGITUDE"] = tt.longitude
+
+			cfg, err := config.Load(getenvFunc(env))
+
+			if tt.wantError != "" {
+				require.ErrorContains(t, err, tt.wantError)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, cfg.Location)
+		})
+	}
+}
+
+func TestLoad_LocationMode(t *testing.T) {
+	tests := []struct {
+		name       string
+		env        map[string]string
+		wantMode   config.LocationMode
+		wantRadius float64
+		wantSpeed  float64
+		wantError  string
+	}{
+		{name: "default mode", wantMode: config.LocationFixed},
+		{name: "explicit fixed", env: map[string]string{"LOCATION_MODE": "fixed"}, wantMode: config.LocationFixed},
+		{name: "unknown mode", env: map[string]string{"LOCATION_MODE": "moving"}, wantError: "LOCATION_MODE"},
+		{name: "wander without center", env: map[string]string{"LOCATION_MODE": "wander"}, wantError: "LATITUDE and LONGITUDE"},
+		{name: "wander default", env: map[string]string{"LOCATION_MODE": "wander", "LATITUDE": "0", "LONGITUDE": "0"}, wantMode: config.LocationWander, wantRadius: 1},
+		{name: "wander custom", env: map[string]string{"LOCATION_MODE": "wander", "LATITUDE": "0", "LONGITUDE": "0", "WANDER_RADIUS_KM": "2.5"}, wantMode: config.LocationWander, wantRadius: 2.5},
+		{name: "non-finite radius", env: map[string]string{"LOCATION_MODE": "wander", "LATITUDE": "0", "LONGITUDE": "0", "WANDER_RADIUS_KM": "NaN"}, wantError: "WANDER_RADIUS_KM"},
+		{name: "route default", env: map[string]string{"LOCATION_MODE": "route"}, wantMode: config.LocationRoute, wantSpeed: 90},
+		{name: "route custom", env: map[string]string{"LOCATION_MODE": "route", "ROUTE_SPEED_KMH": "650.5"}, wantMode: config.LocationRoute, wantSpeed: 650.5},
+		{name: "zero speed", env: map[string]string{"LOCATION_MODE": "route", "ROUTE_SPEED_KMH": "0"}, wantError: "ROUTE_SPEED_KMH"},
+		{name: "negative speed", env: map[string]string{"LOCATION_MODE": "route", "ROUTE_SPEED_KMH": "-1"}, wantError: "ROUTE_SPEED_KMH"},
+		{name: "infinite speed", env: map[string]string{"LOCATION_MODE": "route", "ROUTE_SPEED_KMH": "+Inf"}, wantError: "ROUTE_SPEED_KMH"},
+		{name: "malformed speed", env: map[string]string{"LOCATION_MODE": "route", "ROUTE_SPEED_KMH": "fast"}, wantError: "ROUTE_SPEED_KMH"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			env := validEnv()
+			for key, value := range tt.env {
+				env[key] = value
+			}
+
+			cfg, err := config.Load(getenvFunc(env))
+			if tt.wantError != "" {
+				require.ErrorContains(t, err, tt.wantError)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantMode, cfg.LocationMode)
+			assert.Equal(t, tt.wantRadius, cfg.WanderRadiusKM)
+			assert.Equal(t, tt.wantSpeed, cfg.RouteSpeedKMH)
 		})
 	}
 }

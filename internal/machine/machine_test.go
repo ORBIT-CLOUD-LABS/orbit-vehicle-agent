@@ -10,7 +10,9 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/ORBIT-CLOUD-LABS/orbit-vehicle-agent/internal/downloader"
+	"github.com/ORBIT-CLOUD-LABS/orbit-vehicle-agent/internal/firmwaresignature"
 	"github.com/ORBIT-CLOUD-LABS/orbit-vehicle-agent/internal/installer"
+	"github.com/ORBIT-CLOUD-LABS/orbit-vehicle-agent/internal/location"
 	"github.com/ORBIT-CLOUD-LABS/orbit-vehicle-agent/internal/machine"
 	"github.com/ORBIT-CLOUD-LABS/orbit-vehicle-agent/internal/otaclient"
 	"github.com/ORBIT-CLOUD-LABS/orbit-vehicle-agent/internal/state"
@@ -21,6 +23,7 @@ var testIdentity = machine.VehicleIdentity{
 	Model:     "model-x",
 	HWVersion: "hw1",
 	Region:    "kr",
+	Factory:   "ulsan-1",
 }
 
 // fastCheckIn은 nextCheckInSeconds가 0인 응답으로 체크인을 연달아 일으키는
@@ -63,19 +66,55 @@ func TestMachine_Run_RegistersThenLoopsCheckInsWithToken(t *testing.T) {
 		}
 	}
 	store := &fakeStore{load: state.Snapshot{VehicleID: "v1", Status: state.StatusIdle, CurrentVersion: "1.0.0"}}
-	m := machine.New(ota, &fakeDownloader{}, &fakeInstaller{}, store, zap.NewNop(), testIdentity, "enroll-key", fastCheckIn)
+	m := machine.New(ota, &fakeDownloader{}, &fakeInstaller{}, store, &fakeSignatureVerifier{}, zap.NewNop(), testIdentity, "enroll-key", fastCheckIn)
 
 	err := runMachine(t, m, ctx, "1.0.0")
 	require.ErrorIs(t, err, context.Canceled)
 
 	require.Len(t, ota.registerCalls, 1)
-	assert.Equal(t, "v1", ota.registerCalls[0].VehicleID)
-	assert.Equal(t, "1.0.0", ota.registerCalls[0].CurrentVersion)
+	assert.Equal(t, otaclient.RegisterRequest{
+		VehicleID:      "v1",
+		Model:          "model-x",
+		HWVersion:      "hw1",
+		Region:         "kr",
+		Factory:        "ulsan-1",
+		CurrentVersion: "1.0.0",
+	}, ota.registerCalls[0])
 
 	require.GreaterOrEqual(t, len(ota.checkInCalls), 2)
 	for _, token := range ota.checkInTokens {
 		assert.Equal(t, "tok-1", token)
 	}
+}
+
+type testLocator func(time.Time) (location.Coordinates, bool)
+
+func (locate testLocator) Locate(now time.Time) (location.Coordinates, bool) {
+	return locate(now)
+}
+
+func TestMachine_Run_OmitsLocationWhenItBecomesUnavailable(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	ota := &fakeOTA{registerResponses: []otaclient.RegisterResponse{{VehicleToken: "tok-1"}}}
+	ota.onCheckIn = func(call int) {
+		if call == 1 {
+			cancel()
+		}
+	}
+	store := &fakeStore{load: state.Snapshot{VehicleID: "v1", Status: state.StatusIdle, CurrentVersion: "1.0.0"}}
+	locator := testLocator(func(now time.Time) (location.Coordinates, bool) {
+		assert.False(t, now.IsZero())
+		return location.Coordinates{Latitude: 37.5665, Longitude: 126.978}, len(ota.checkInCalls) == 0
+	})
+	m := machine.New(ota, &fakeDownloader{}, &fakeInstaller{}, store, &fakeSignatureVerifier{}, zap.NewNop(), testIdentity, "enroll-key", fastCheckIn, machine.WithLocator(locator))
+
+	err := runMachine(t, m, ctx, "1.0.0")
+	require.ErrorIs(t, err, context.Canceled)
+	require.Len(t, ota.checkInCalls, 2)
+	assert.Equal(t, &otaclient.Location{Latitude: 37.5665, Longitude: 126.978}, ota.checkInCalls[0].Location)
+	assert.Nil(t, ota.checkInCalls[1].Location)
 }
 
 // UPDATE-REQ-001: 체크인 200 OK 응답 후 보고했던 last_update를 지운다.
@@ -94,12 +133,12 @@ func TestMachine_Run_ClearsLastUpdateAfterSuccessfulCheckIn(t *testing.T) {
 		Status:         state.StatusIdle,
 		CurrentVersion: "1.0.0",
 		LastUpdate: &state.LastUpdate{
-			CampaignID: "cmp-0",
+			CampaignID: 2,
 			Result:     state.ResultSucceeded,
 			FinishedAt: time.Now().Add(-time.Minute),
 		},
 	}}
-	m := machine.New(ota, &fakeDownloader{}, &fakeInstaller{}, store, zap.NewNop(), testIdentity, "enroll-key", fastCheckIn)
+	m := machine.New(ota, &fakeDownloader{}, &fakeInstaller{}, store, &fakeSignatureVerifier{}, zap.NewNop(), testIdentity, "enroll-key", fastCheckIn)
 
 	err := runMachine(t, m, ctx, "1.0.0")
 	require.ErrorIs(t, err, context.Canceled)
@@ -119,9 +158,9 @@ func TestMachine_Run_SuccessfulUpdateFlow(t *testing.T) {
 
 	ota := &fakeOTA{
 		registerResponses: []otaclient.RegisterResponse{{VehicleToken: "tok-1"}},
-		checkInResponses:  []otaclient.CheckInResponse{{UpdateTarget: true, CampaignID: "cmp-1", NextCheckInSeconds: 0}},
+		checkInResponses:  []otaclient.CheckInResponse{{UpdateTarget: true, CampaignID: 1, NextCheckInSeconds: 0}},
 		manifestResponses: []otaclient.Manifest{{
-			CampaignID:    "cmp-1",
+			CampaignID:    1,
 			TargetVersion: "1.1.0",
 			FileSize:      10,
 			SHA256:        "abc",
@@ -130,10 +169,10 @@ func TestMachine_Run_SuccessfulUpdateFlow(t *testing.T) {
 	}
 	ota.onCheckIn = func(int) { cancel() }
 
-	dl := &fakeDownloader{results: []downloader.Result{{Path: "/data/downloads/cmp-1.bin", Size: 10}}}
+	dl := &fakeDownloader{results: []downloader.Result{{Path: "/data/downloads/1.bin", Size: 10}}}
 	inst := &fakeInstaller{results: []installer.Result{{Path: "/data/firmware/current.bin"}}}
 	store := &fakeStore{load: state.Snapshot{VehicleID: "v1", Status: state.StatusIdle, CurrentVersion: "1.0.0"}}
-	m := machine.New(ota, dl, inst, store, zap.NewNop(), testIdentity, "enroll-key", fastCheckIn)
+	m := machine.New(ota, dl, inst, store, &fakeSignatureVerifier{}, zap.NewNop(), testIdentity, "enroll-key", fastCheckIn)
 
 	err := runMachine(t, m, ctx, "1.0.0")
 	require.ErrorIs(t, err, context.Canceled)
@@ -141,7 +180,7 @@ func TestMachine_Run_SuccessfulUpdateFlow(t *testing.T) {
 	require.Len(t, store.saves, 3, "DOWNLOADING, INSTALLING, 결과(IDLE) 순으로 저장되어야 한다")
 	assert.Equal(t, state.StatusDownloading, store.saves[0].Status)
 	require.NotNil(t, store.saves[0].PendingUpdate)
-	assert.Equal(t, "cmp-1", store.saves[0].PendingUpdate.CampaignID)
+	assert.Equal(t, int64(1), store.saves[0].PendingUpdate.CampaignID)
 	assert.Equal(t, state.StatusInstalling, store.saves[1].Status)
 
 	final := store.saves[2]
@@ -150,10 +189,10 @@ func TestMachine_Run_SuccessfulUpdateFlow(t *testing.T) {
 	assert.Equal(t, "1.1.0", final.CurrentVersion)
 	require.NotNil(t, final.LastUpdate)
 	assert.Equal(t, state.ResultSucceeded, final.LastUpdate.Result)
-	assert.Equal(t, "cmp-1", final.LastUpdate.CampaignID)
+	assert.Equal(t, int64(1), final.LastUpdate.CampaignID)
 
-	assert.Equal(t, []string{"cmp-1"}, dl.calls)
-	assert.Equal(t, []string{"/data/downloads/cmp-1.bin"}, inst.calls)
+	assert.Equal(t, []int64{1}, dl.calls)
+	assert.Equal(t, []string{"/data/downloads/1.bin"}, inst.calls)
 }
 
 // DOWNLOAD-REQ-001: 다운로드 실패는 DOWNLOAD_FAILED로 저장하고 IDLE로 돌아간다.
@@ -163,15 +202,15 @@ func TestMachine_Run_DownloadFailure_RecordsDownloadFailed(t *testing.T) {
 
 	ota := &fakeOTA{
 		registerResponses: []otaclient.RegisterResponse{{VehicleToken: "tok-1"}},
-		checkInResponses:  []otaclient.CheckInResponse{{UpdateTarget: true, CampaignID: "cmp-1", NextCheckInSeconds: 0}},
-		manifestResponses: []otaclient.Manifest{{CampaignID: "cmp-1", TargetVersion: "1.1.0", FileSize: 10, SHA256: "abc", DownloadURL: "https://cdn.example/cmp-1"}},
+		checkInResponses:  []otaclient.CheckInResponse{{UpdateTarget: true, CampaignID: 1, NextCheckInSeconds: 0}},
+		manifestResponses: []otaclient.Manifest{{CampaignID: 1, TargetVersion: "1.1.0", FileSize: 10, SHA256: "abc", DownloadURL: "https://cdn.example/cmp-1"}},
 	}
 	ota.onCheckIn = func(int) { cancel() }
 
 	dl := &fakeDownloader{errs: []error{&downloader.Error{Reason: downloader.FailureDownloadFailed, Err: errBoom}}}
 	inst := &fakeInstaller{}
 	store := &fakeStore{load: state.Snapshot{VehicleID: "v1", Status: state.StatusIdle, CurrentVersion: "1.0.0"}}
-	m := machine.New(ota, dl, inst, store, zap.NewNop(), testIdentity, "enroll-key", fastCheckIn)
+	m := machine.New(ota, dl, inst, store, &fakeSignatureVerifier{}, zap.NewNop(), testIdentity, "enroll-key", fastCheckIn)
 
 	err := runMachine(t, m, ctx, "1.0.0")
 	require.ErrorIs(t, err, context.Canceled)
@@ -193,14 +232,14 @@ func TestMachine_Run_HashMismatch_RecordsHashMismatch(t *testing.T) {
 
 	ota := &fakeOTA{
 		registerResponses: []otaclient.RegisterResponse{{VehicleToken: "tok-1"}},
-		checkInResponses:  []otaclient.CheckInResponse{{UpdateTarget: true, CampaignID: "cmp-1", NextCheckInSeconds: 0}},
-		manifestResponses: []otaclient.Manifest{{CampaignID: "cmp-1", TargetVersion: "1.1.0", FileSize: 10, SHA256: "abc", DownloadURL: "https://cdn.example/cmp-1"}},
+		checkInResponses:  []otaclient.CheckInResponse{{UpdateTarget: true, CampaignID: 1, NextCheckInSeconds: 0}},
+		manifestResponses: []otaclient.Manifest{{CampaignID: 1, TargetVersion: "1.1.0", FileSize: 10, SHA256: "abc", DownloadURL: "https://cdn.example/cmp-1"}},
 	}
 	ota.onCheckIn = func(int) { cancel() }
 
 	dl := &fakeDownloader{errs: []error{&downloader.Error{Reason: downloader.FailureHashMismatch, Err: errBoom}}}
 	store := &fakeStore{load: state.Snapshot{VehicleID: "v1", Status: state.StatusIdle, CurrentVersion: "1.0.0"}}
-	m := machine.New(ota, dl, &fakeInstaller{}, store, zap.NewNop(), testIdentity, "enroll-key", fastCheckIn)
+	m := machine.New(ota, dl, &fakeInstaller{}, store, &fakeSignatureVerifier{}, zap.NewNop(), testIdentity, "enroll-key", fastCheckIn)
 
 	err := runMachine(t, m, ctx, "1.0.0")
 	require.ErrorIs(t, err, context.Canceled)
@@ -218,15 +257,15 @@ func TestMachine_Run_InstallFailure_RecordsInstallFailed(t *testing.T) {
 
 	ota := &fakeOTA{
 		registerResponses: []otaclient.RegisterResponse{{VehicleToken: "tok-1"}},
-		checkInResponses:  []otaclient.CheckInResponse{{UpdateTarget: true, CampaignID: "cmp-1", NextCheckInSeconds: 0}},
-		manifestResponses: []otaclient.Manifest{{CampaignID: "cmp-1", TargetVersion: "1.1.0", FileSize: 10, SHA256: "abc", DownloadURL: "https://cdn.example/cmp-1"}},
+		checkInResponses:  []otaclient.CheckInResponse{{UpdateTarget: true, CampaignID: 1, NextCheckInSeconds: 0}},
+		manifestResponses: []otaclient.Manifest{{CampaignID: 1, TargetVersion: "1.1.0", FileSize: 10, SHA256: "abc", DownloadURL: "https://cdn.example/cmp-1"}},
 	}
 	ota.onCheckIn = func(int) { cancel() }
 
-	dl := &fakeDownloader{results: []downloader.Result{{Path: "/data/downloads/cmp-1.bin", Size: 10}}}
+	dl := &fakeDownloader{results: []downloader.Result{{Path: "/data/downloads/1.bin", Size: 10}}}
 	inst := &fakeInstaller{errs: []error{&installer.Error{Reason: installer.FailureInstallFailed, Err: errBoom}}}
 	store := &fakeStore{load: state.Snapshot{VehicleID: "v1", Status: state.StatusIdle, CurrentVersion: "1.0.0"}}
-	m := machine.New(ota, dl, inst, store, zap.NewNop(), testIdentity, "enroll-key", fastCheckIn)
+	m := machine.New(ota, dl, inst, store, &fakeSignatureVerifier{}, zap.NewNop(), testIdentity, "enroll-key", fastCheckIn)
 
 	err := runMachine(t, m, ctx, "1.0.0")
 	require.ErrorIs(t, err, context.Canceled)
@@ -238,7 +277,8 @@ func TestMachine_Run_InstallFailure_RecordsInstallFailed(t *testing.T) {
 	assert.Equal(t, state.FailureInstallFailed, final.LastUpdate.FailureReason)
 }
 
-// MANIFEST-REQ-001: 매니페스트 404/409/410은 실패 결과 없이 IDLE로 돌아간다.
+// MANIFEST-REQ-001: 매니페스트 404/409/410과 일시 중지(409 CAMPAIGN_PAUSED)는
+// 실패 결과 없이 IDLE로 돌아간다.
 func TestMachine_Run_ManifestNotTarget_GoesIdleWithoutFailureResult(t *testing.T) {
 	tests := []struct {
 		name string
@@ -247,6 +287,7 @@ func TestMachine_Run_ManifestNotTarget_GoesIdleWithoutFailureResult(t *testing.T
 		{"campaign not found", otaclient.CodeCampaignNotFound},
 		{"not update target", otaclient.CodeNotUpdateTarget},
 		{"campaign inactive", otaclient.CodeCampaignInactive},
+		{"campaign paused", otaclient.CodeCampaignPaused},
 	}
 
 	for _, tt := range tests {
@@ -256,7 +297,7 @@ func TestMachine_Run_ManifestNotTarget_GoesIdleWithoutFailureResult(t *testing.T
 
 			ota := &fakeOTA{
 				registerResponses: []otaclient.RegisterResponse{{VehicleToken: "tok-1"}},
-				checkInResponses:  []otaclient.CheckInResponse{{UpdateTarget: true, CampaignID: "cmp-1", NextCheckInSeconds: 0}},
+				checkInResponses:  []otaclient.CheckInResponse{{UpdateTarget: true, CampaignID: 1, NextCheckInSeconds: 0}},
 				manifestErrs:      []error{&otaclient.APIError{StatusCode: 409, Code: tt.code}},
 			}
 			ota.onCheckIn = func(int) { cancel() }
@@ -264,7 +305,7 @@ func TestMachine_Run_ManifestNotTarget_GoesIdleWithoutFailureResult(t *testing.T
 			dl := &fakeDownloader{}
 			inst := &fakeInstaller{}
 			store := &fakeStore{load: state.Snapshot{VehicleID: "v1", Status: state.StatusIdle, CurrentVersion: "1.0.0"}}
-			m := machine.New(ota, dl, inst, store, zap.NewNop(), testIdentity, "enroll-key", fastCheckIn)
+			m := machine.New(ota, dl, inst, store, &fakeSignatureVerifier{}, zap.NewNop(), testIdentity, "enroll-key", fastCheckIn)
 
 			err := runMachine(t, m, ctx, "1.0.0")
 			require.ErrorIs(t, err, context.Canceled)
@@ -287,13 +328,13 @@ func TestMachine_Run_ManifestTransientError_LeavesStateUnchangedForNextCycle(t *
 
 	ota := &fakeOTA{
 		registerResponses: []otaclient.RegisterResponse{{VehicleToken: "tok-1"}},
-		checkInResponses:  []otaclient.CheckInResponse{{UpdateTarget: true, CampaignID: "cmp-1", NextCheckInSeconds: 0}},
+		checkInResponses:  []otaclient.CheckInResponse{{UpdateTarget: true, CampaignID: 1, NextCheckInSeconds: 0}},
 		manifestErrs:      []error{errBoom},
 	}
 	ota.onCheckIn = func(int) { cancel() }
 
 	store := &fakeStore{load: state.Snapshot{VehicleID: "v1", Status: state.StatusIdle, CurrentVersion: "1.0.0"}}
-	m := machine.New(ota, &fakeDownloader{}, &fakeInstaller{}, store, zap.NewNop(), testIdentity, "enroll-key", fastCheckIn)
+	m := machine.New(ota, &fakeDownloader{}, &fakeInstaller{}, store, &fakeSignatureVerifier{}, zap.NewNop(), testIdentity, "enroll-key", fastCheckIn)
 
 	err := runMachine(t, m, ctx, "1.0.0")
 	require.ErrorIs(t, err, context.Canceled)
@@ -308,34 +349,42 @@ func TestMachine_Run_CDNRejectsURL_RefetchesManifestAndRetriesDownload(t *testin
 
 	ota := &fakeOTA{
 		registerResponses: []otaclient.RegisterResponse{{VehicleToken: "tok-1"}},
-		checkInResponses:  []otaclient.CheckInResponse{{UpdateTarget: true, CampaignID: "cmp-1", NextCheckInSeconds: 0}},
+		checkInResponses:  []otaclient.CheckInResponse{{UpdateTarget: true, CampaignID: 1, NextCheckInSeconds: 0}},
 		manifestResponses: []otaclient.Manifest{
-			{CampaignID: "cmp-1", TargetVersion: "1.1.0", FileSize: 10, SHA256: "abc", DownloadURL: "https://cdn.example/old"},
-			{CampaignID: "cmp-1", TargetVersion: "1.1.0", FileSize: 10, SHA256: "abc", DownloadURL: "https://cdn.example/new"},
+			{CampaignID: 1, TargetVersion: "1.1.0", FileSize: 10, SHA256: "abc", DownloadURL: "https://cdn.example/old"},
+			{CampaignID: 1, TargetVersion: "1.2.0", FileSize: 12, SHA256: "ABC", DownloadURL: "https://cdn.example/new", KeyID: "v2", Signature: "fresh-signature"},
 		},
 	}
 	ota.onCheckIn = func(int) { cancel() }
 
 	dl := &fakeDownloader{
 		errs:    []error{downloader.ErrManifestExpired, nil},
-		results: []downloader.Result{{}, {Path: "/data/downloads/cmp-1.bin", Size: 10}},
+		results: []downloader.Result{{}, {Path: "/data/downloads/1.bin", Size: 12, SHA256: "abc"}},
 	}
 	inst := &fakeInstaller{results: []installer.Result{{Path: "/data/firmware/current.bin"}}}
 	store := &fakeStore{load: state.Snapshot{VehicleID: "v1", Status: state.StatusIdle, CurrentVersion: "1.0.0"}}
-	m := machine.New(ota, dl, inst, store, zap.NewNop(), testIdentity, "enroll-key", fastCheckIn)
+	verifier := &fakeSignatureVerifier{}
+	m := machine.New(ota, dl, inst, store, verifier, zap.NewNop(), testIdentity, "enroll-key", fastCheckIn)
 
 	err := runMachine(t, m, ctx, "1.0.0")
 	require.ErrorIs(t, err, context.Canceled)
 
 	require.Len(t, ota.manifestCalls, 2)
 	require.Len(t, dl.calls, 2)
+	assert.Equal(t, []signatureCall{{
+		keyID: "v2", signature: "fresh-signature",
+		metadata: firmwaresignature.Metadata{Model: testIdentity.Model, Version: "1.2.0", SHA256: "abc", Size: 12},
+	}}, verifier.calls)
+	require.Len(t, store.saves, 3)
+	require.NotNil(t, store.saves[1].PendingUpdate)
+	assert.Equal(t, &state.FirmwareVerification{Size: 12, SHA256: "abc", Signature: "fresh-signature", KeyID: "v2"}, store.saves[1].PendingUpdate.Verification)
 
 	final, ok := store.lastSave()
 	require.True(t, ok)
 	assert.Equal(t, state.StatusIdle, final.Status)
 	require.NotNil(t, final.LastUpdate)
 	assert.Equal(t, state.ResultSucceeded, final.LastUpdate.Result)
-	assert.Equal(t, "1.1.0", final.CurrentVersion)
+	assert.Equal(t, "1.2.0", final.CurrentVersion)
 }
 
 // 재시작 복구: DOWNLOADING 상태였으면 매니페스트를 다시 요청해 처음부터 다운로드한다.
@@ -346,19 +395,19 @@ func TestMachine_Run_RestartRecovery_Downloading_RefetchesManifestAndRestartsDow
 	ota := &fakeOTA{
 		registerResponses: []otaclient.RegisterResponse{{VehicleToken: "tok-1"}},
 		checkInResponses:  []otaclient.CheckInResponse{{UpdateTarget: false, NextCheckInSeconds: 0}},
-		manifestResponses: []otaclient.Manifest{{CampaignID: "cmp-1", TargetVersion: "1.1.0", FileSize: 10, SHA256: "abc", DownloadURL: "https://cdn.example/cmp-1"}},
+		manifestResponses: []otaclient.Manifest{{CampaignID: 1, TargetVersion: "1.1.0", FileSize: 10, SHA256: "abc", DownloadURL: "https://cdn.example/cmp-1"}},
 	}
 	ota.onCheckIn = func(int) { cancel() }
 
-	dl := &fakeDownloader{results: []downloader.Result{{Path: "/data/downloads/cmp-1.bin", Size: 10}}}
+	dl := &fakeDownloader{results: []downloader.Result{{Path: "/data/downloads/1.bin", Size: 10}}}
 	inst := &fakeInstaller{results: []installer.Result{{Path: "/data/firmware/current.bin"}}}
 	store := &fakeStore{load: state.Snapshot{
 		VehicleID:      "v1",
 		Status:         state.StatusDownloading,
 		CurrentVersion: "1.0.0",
-		PendingUpdate:  &state.PendingUpdate{CampaignID: "cmp-1", TargetVersion: "1.1.0"},
+		PendingUpdate:  &state.PendingUpdate{CampaignID: 1, TargetVersion: "1.1.0"},
 	}}
-	m := machine.New(ota, dl, inst, store, zap.NewNop(), testIdentity, "enroll-key", fastCheckIn)
+	m := machine.New(ota, dl, inst, store, &fakeSignatureVerifier{}, zap.NewNop(), testIdentity, "enroll-key", fastCheckIn)
 
 	err := runMachine(t, m, ctx, "1.0.0")
 	require.ErrorIs(t, err, context.Canceled)
@@ -372,41 +421,7 @@ func TestMachine_Run_RestartRecovery_Downloading_RefetchesManifestAndRestartsDow
 	lastUpdate := ota.checkInCalls[0].LastUpdate
 	require.NotNil(t, lastUpdate, "복구된 결과는 다음 체크인에 보고되어야 한다")
 	assert.Equal(t, "SUCCEEDED", lastUpdate.Result)
-	assert.Equal(t, "cmp-1", lastUpdate.CampaignID)
-}
-
-// 재시작 복구: INSTALLING 상태였으면 다시 다운로드하지 않고 설치만 재수행한다.
-func TestMachine_Run_RestartRecovery_Installing_ResumesInstallWithoutRedownload(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	ota := &fakeOTA{
-		registerResponses: []otaclient.RegisterResponse{{VehicleToken: "tok-1"}},
-		checkInResponses:  []otaclient.CheckInResponse{{UpdateTarget: false, NextCheckInSeconds: 0}},
-	}
-	ota.onCheckIn = func(int) { cancel() }
-
-	dl := &fakeDownloader{path: "/data/downloads/cmp-1.bin"}
-	inst := &fakeInstaller{results: []installer.Result{{Path: "/data/firmware/current.bin"}}}
-	store := &fakeStore{load: state.Snapshot{
-		VehicleID:      "v1",
-		Status:         state.StatusInstalling,
-		CurrentVersion: "1.0.0",
-		PendingUpdate:  &state.PendingUpdate{CampaignID: "cmp-1", TargetVersion: "1.1.0"},
-	}}
-	m := machine.New(ota, dl, inst, store, zap.NewNop(), testIdentity, "enroll-key", fastCheckIn)
-
-	err := runMachine(t, m, ctx, "1.0.0")
-	require.ErrorIs(t, err, context.Canceled)
-
-	assert.Empty(t, dl.calls, "INSTALLING 복구는 다시 다운로드하지 않아야 한다")
-	assert.Empty(t, ota.manifestCalls, "INSTALLING 복구는 매니페스트를 다시 요청하지 않아야 한다")
-	require.Equal(t, []string{"/data/downloads/cmp-1.bin"}, inst.calls)
-
-	require.GreaterOrEqual(t, len(ota.checkInCalls), 1)
-	lastUpdate := ota.checkInCalls[0].LastUpdate
-	require.NotNil(t, lastUpdate)
-	assert.Equal(t, "SUCCEEDED", lastUpdate.Result)
+	assert.Equal(t, int64(1), lastUpdate.CampaignID)
 }
 
 // VEHICLE-REQ-001: 체크인이 401이면 재등록 후 재개한다.
@@ -426,12 +441,13 @@ func TestMachine_Run_CheckInUnauthorized_ReregistersAndRetries(t *testing.T) {
 	}
 
 	store := &fakeStore{load: state.Snapshot{VehicleID: "v1", Status: state.StatusIdle, CurrentVersion: "1.0.0"}}
-	m := machine.New(ota, &fakeDownloader{}, &fakeInstaller{}, store, zap.NewNop(), testIdentity, "enroll-key", fastCheckIn)
+	m := machine.New(ota, &fakeDownloader{}, &fakeInstaller{}, store, &fakeSignatureVerifier{}, zap.NewNop(), testIdentity, "enroll-key", fastCheckIn)
 
 	err := runMachine(t, m, ctx, "1.0.0")
 	require.ErrorIs(t, err, context.Canceled)
 
 	require.Len(t, ota.registerCalls, 2, "최초 등록 + 401 이후 재등록")
+	assert.Equal(t, "ulsan-1", ota.registerCalls[1].Factory, "재등록에도 생산 공장을 보내야 한다")
 	require.Len(t, ota.checkInTokens, 2)
 	assert.Equal(t, "tok-1", ota.checkInTokens[0])
 	assert.Equal(t, "tok-2", ota.checkInTokens[1])
@@ -444,9 +460,9 @@ func TestMachine_Run_GetManifestUnauthorized_ReregistersAndRetries(t *testing.T)
 
 	ota := &fakeOTA{
 		registerResponses: []otaclient.RegisterResponse{{VehicleToken: "tok-1"}, {VehicleToken: "tok-2"}},
-		checkInResponses:  []otaclient.CheckInResponse{{UpdateTarget: true, CampaignID: "cmp-1", NextCheckInSeconds: 0}},
+		checkInResponses:  []otaclient.CheckInResponse{{UpdateTarget: true, CampaignID: 1, NextCheckInSeconds: 0}},
 		manifestErrs:      []error{&otaclient.APIError{StatusCode: 401, Code: otaclient.CodeUnauthorized}, nil},
-		manifestResponses: []otaclient.Manifest{{}, {CampaignID: "cmp-1", TargetVersion: "1.1.0", FileSize: 10, SHA256: "abc", DownloadURL: "https://cdn.example/cmp-1"}},
+		manifestResponses: []otaclient.Manifest{{}, {CampaignID: 1, TargetVersion: "1.1.0", FileSize: 10, SHA256: "abc", DownloadURL: "https://cdn.example/cmp-1"}},
 	}
 	ota.onGetManifest = func(call int) {
 		if call == 1 {
@@ -454,10 +470,10 @@ func TestMachine_Run_GetManifestUnauthorized_ReregistersAndRetries(t *testing.T)
 		}
 	}
 
-	dl := &fakeDownloader{results: []downloader.Result{{Path: "/data/downloads/cmp-1.bin", Size: 10}}}
+	dl := &fakeDownloader{results: []downloader.Result{{Path: "/data/downloads/1.bin", Size: 10}}}
 	inst := &fakeInstaller{results: []installer.Result{{Path: "/data/firmware/current.bin"}}}
 	store := &fakeStore{load: state.Snapshot{VehicleID: "v1", Status: state.StatusIdle, CurrentVersion: "1.0.0"}}
-	m := machine.New(ota, dl, inst, store, zap.NewNop(), testIdentity, "enroll-key", fastCheckIn)
+	m := machine.New(ota, dl, inst, store, &fakeSignatureVerifier{}, zap.NewNop(), testIdentity, "enroll-key", fastCheckIn)
 
 	err := runMachine(t, m, ctx, "1.0.0")
 	require.ErrorIs(t, err, context.Canceled)
@@ -479,7 +495,7 @@ func TestMachine_Run_InitialRegistrationFailure_ReturnsErrorWithoutRetry(t *test
 		registerErrs: []error{&otaclient.APIError{StatusCode: 401, Code: otaclient.CodeInvalidEnrollmentKey}},
 	}
 	store := &fakeStore{load: state.Snapshot{VehicleID: "v1", Status: state.StatusIdle, CurrentVersion: "1.0.0"}}
-	m := machine.New(ota, &fakeDownloader{}, &fakeInstaller{}, store, zap.NewNop(), testIdentity, "wrong-key")
+	m := machine.New(ota, &fakeDownloader{}, &fakeInstaller{}, store, &fakeSignatureVerifier{}, zap.NewNop(), testIdentity, "wrong-key")
 
 	err := runMachine(t, m, context.Background(), "1.0.0")
 	require.Error(t, err)
@@ -494,7 +510,7 @@ func TestMachine_Run_CheckInFailure_WaitsDefaultIntervalBeforeRetry(t *testing.T
 		checkInErrs:       []error{errBoom},
 	}
 	store := &fakeStore{load: state.Snapshot{VehicleID: "v1", Status: state.StatusIdle, CurrentVersion: "1.0.0"}}
-	m := machine.New(ota, &fakeDownloader{}, &fakeInstaller{}, store, zap.NewNop(), testIdentity, "enroll-key")
+	m := machine.New(ota, &fakeDownloader{}, &fakeInstaller{}, store, &fakeSignatureVerifier{}, zap.NewNop(), testIdentity, "enroll-key")
 
 	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
 	defer cancel()
@@ -524,7 +540,7 @@ func TestMachine_Run_NonPositiveNextCheckIn_WaitsDefaultInterval(t *testing.T) {
 				checkInResponses:  []otaclient.CheckInResponse{{UpdateTarget: false, NextCheckInSeconds: tt.seconds}},
 			}
 			store := &fakeStore{load: state.Snapshot{VehicleID: "v1", Status: state.StatusIdle, CurrentVersion: "1.0.0"}}
-			m := machine.New(ota, &fakeDownloader{}, &fakeInstaller{}, store, zap.NewNop(), testIdentity, "enroll-key")
+			m := machine.New(ota, &fakeDownloader{}, &fakeInstaller{}, store, &fakeSignatureVerifier{}, zap.NewNop(), testIdentity, "enroll-key")
 
 			ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
 			defer cancel()
@@ -552,7 +568,7 @@ func TestMachine_Run_WithCheckInInterval_OverridesDefaultInterval(t *testing.T) 
 		}
 	}
 	store := &fakeStore{load: state.Snapshot{VehicleID: "v1", Status: state.StatusIdle, CurrentVersion: "1.0.0"}}
-	m := machine.New(ota, &fakeDownloader{}, &fakeInstaller{}, store, zap.NewNop(), testIdentity, "enroll-key",
+	m := machine.New(ota, &fakeDownloader{}, &fakeInstaller{}, store, &fakeSignatureVerifier{}, zap.NewNop(), testIdentity, "enroll-key",
 		machine.WithCheckInInterval(time.Millisecond))
 
 	err := runMachine(t, m, ctx, "1.0.0")

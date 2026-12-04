@@ -39,11 +39,15 @@ func TestStore_SaveThenLoad_RoundTrips(t *testing.T) {
 		Status:         state.StatusDownloading,
 		CurrentVersion: "1.0.0",
 		PendingUpdate: &state.PendingUpdate{
-			CampaignID:    "cmp-1",
+			CampaignID:    1,
 			TargetVersion: "1.1.0",
 		},
 	}
 	require.NoError(t, store.Save(ctx, want))
+	data, err := os.ReadFile(filepath.Join(dir, "state.json"))
+	require.NoError(t, err)
+	assert.Contains(t, string(data), `"campaign_id": 1`)
+	assert.NotContains(t, string(data), `"edge_id"`)
 
 	got, err := store.Load(ctx, "1.0.0")
 
@@ -53,25 +57,69 @@ func TestStore_SaveThenLoad_RoundTrips(t *testing.T) {
 
 // UPDATE-REQ-001
 func TestStore_SaveThenLoad_WithLastUpdate(t *testing.T) {
-	dir := t.TempDir()
-	store := state.NewStore(dir, "car-0001")
-	ctx := context.Background()
+	for _, reason := range []state.FailureReason{
+		state.FailureHashMismatch,
+		"SIGNATURE_INVALID",
+		"DOWNGRADE_REJECTED",
+	} {
+		t.Run(string(reason), func(t *testing.T) {
+			dir := t.TempDir()
+			store := state.NewStore(dir, "car-0001")
+			ctx := context.Background()
 
+			want := state.Snapshot{
+				VehicleID:      "car-0001",
+				Status:         state.StatusIdle,
+				CurrentVersion: "1.0.0",
+				LastUpdate: &state.LastUpdate{
+					CampaignID:    1,
+					Result:        state.ResultFailed,
+					FailureReason: reason,
+					FailureDetail: "update verification failed",
+					FinishedAt:    time.Date(2026, 10, 10, 0, 0, 0, 0, time.UTC),
+				},
+			}
+			require.NoError(t, store.Save(ctx, want))
+			data, err := os.ReadFile(filepath.Join(dir, "state.json"))
+			require.NoError(t, err)
+			assert.Contains(t, string(data), `"campaign_id": 1`)
+			assert.NotContains(t, string(data), `"edge_id"`)
+
+			got, err := store.Load(ctx, "1.0.0")
+
+			require.NoError(t, err)
+			assert.Equal(t, want, got)
+		})
+	}
+}
+
+func TestStore_SaveThenLoad_EdgeIDs(t *testing.T) {
+	dir := t.TempDir()
+	ctx := context.Background()
 	want := state.Snapshot{
 		VehicleID:      "car-0001",
-		Status:         state.StatusIdle,
-		CurrentVersion: "1.0.0",
+		Status:         state.StatusInstalling,
+		CurrentVersion: "1.1.0",
+		PendingUpdate: &state.PendingUpdate{
+			CampaignID:    2,
+			TargetVersion: "1.2.0",
+			EdgeID:        "edge-daejeon",
+		},
 		LastUpdate: &state.LastUpdate{
-			CampaignID:    "cmp-1",
-			Result:        state.ResultFailed,
-			FailureReason: state.FailureHashMismatch,
-			FailureDetail: "sha256 mismatch",
-			FinishedAt:    time.Date(2026, 10, 10, 0, 0, 0, 0, time.UTC),
+			CampaignID: 1,
+			Result:     state.ResultSucceeded,
+			EdgeID:     "edge-seoul",
+			FinishedAt: time.Date(2026, 10, 10, 0, 0, 0, 0, time.UTC),
 		},
 	}
-	require.NoError(t, store.Save(ctx, want))
 
-	got, err := store.Load(ctx, "1.0.0")
+	require.NoError(t, state.NewStore(dir, "car-0001").Save(ctx, want))
+	data, err := os.ReadFile(filepath.Join(dir, "state.json"))
+	require.NoError(t, err)
+	assert.Contains(t, string(data), `"edge_id": "edge-daejeon"`)
+	assert.Contains(t, string(data), `"edge_id": "edge-seoul"`)
+
+	got, err := state.NewStore(dir, "car-0001").Load(ctx, "1.1.0")
 
 	require.NoError(t, err)
 	assert.Equal(t, want, got)
@@ -130,7 +178,7 @@ func TestStore_Save_RejectsInvalidState(t *testing.T) {
 				VehicleID:      "car-0001",
 				Status:         state.StatusIdle,
 				CurrentVersion: "1.0.0",
-				PendingUpdate:  &state.PendingUpdate{CampaignID: "cmp-1", TargetVersion: "1.1.0"},
+				PendingUpdate:  &state.PendingUpdate{CampaignID: 1, TargetVersion: "1.1.0"},
 			},
 		},
 		{
@@ -153,7 +201,7 @@ func TestStore_Save_RejectsInvalidState(t *testing.T) {
 				Status:         state.StatusIdle,
 				CurrentVersion: "1.0.0",
 				LastUpdate: &state.LastUpdate{
-					CampaignID: "cmp-1",
+					CampaignID: 1,
 					Result:     state.ResultFailed,
 					FinishedAt: time.Now(),
 				},
@@ -166,7 +214,7 @@ func TestStore_Save_RejectsInvalidState(t *testing.T) {
 				Status:         state.StatusIdle,
 				CurrentVersion: "1.0.0",
 				LastUpdate: &state.LastUpdate{
-					CampaignID:    "cmp-1",
+					CampaignID:    1,
 					Result:        state.ResultSucceeded,
 					FailureReason: state.FailureInstallFailed,
 					FinishedAt:    time.Now(),
@@ -180,7 +228,7 @@ func TestStore_Save_RejectsInvalidState(t *testing.T) {
 				Status:         state.StatusIdle,
 				CurrentVersion: "1.0.0",
 				LastUpdate: &state.LastUpdate{
-					CampaignID: "cmp-1",
+					CampaignID: 1,
 					Result:     state.ResultSucceeded,
 				},
 			},

@@ -8,12 +8,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"time"
 
 	"go.uber.org/zap"
 
 	"github.com/ORBIT-CLOUD-LABS/orbit-vehicle-agent/internal/downloader"
 	"github.com/ORBIT-CLOUD-LABS/orbit-vehicle-agent/internal/installer"
+	"github.com/ORBIT-CLOUD-LABS/orbit-vehicle-agent/internal/location"
 	"github.com/ORBIT-CLOUD-LABS/orbit-vehicle-agent/internal/otaclient"
 	"github.com/ORBIT-CLOUD-LABS/orbit-vehicle-agent/internal/state"
 )
@@ -27,13 +29,18 @@ const defaultCheckInInterval = 30 * time.Second
 type OTAClient interface {
 	Register(ctx context.Context, enrollmentKey string, req otaclient.RegisterRequest) (otaclient.RegisterResponse, error)
 	CheckIn(ctx context.Context, vehicleID, vehicleToken string, req otaclient.CheckInRequest) (otaclient.CheckInResponse, error)
-	GetManifest(ctx context.Context, vehicleID, campaignID, vehicleToken string) (otaclient.Manifest, error)
+	GetManifest(ctx context.Context, vehicleID string, campaignID int64, vehicleToken string) (otaclient.Manifest, error)
+}
+
+// Locator는 주어진 시각에 보고할 차량 위치를 제공한다.
+type Locator interface {
+	Locate(now time.Time) (location.Coordinates, bool)
 }
 
 // Downloader는 상태 머신이 호출하는 downloader.Downloader의 메서드 집합이다.
 type Downloader interface {
-	Download(ctx context.Context, campaignID, downloadURL string, fileSize int64, expectedSHA256 string) (downloader.Result, error)
-	Path(campaignID string) string
+	Download(ctx context.Context, campaignID int64, downloadURL string, fileSize int64, expectedSHA256 string) (downloader.Result, error)
+	Path(campaignID int64) string
 }
 
 // Installer는 상태 머신이 호출하는 installer.Installer의 메서드 집합이다.
@@ -54,6 +61,7 @@ type VehicleIdentity struct {
 	Model     string
 	HWVersion string
 	Region    string
+	Factory   string
 }
 
 // Machine은 차량 에이전트의 등록·체크인·업데이트 루프를 실행한다. 공개된
@@ -63,15 +71,18 @@ type Machine struct {
 	downloader Downloader
 	installer  Installer
 	store      StateStore
+	verifier   SignatureVerifier
 	logger     *zap.Logger
 
 	identity      VehicleIdentity
 	enrollmentKey string
 
 	checkInInterval time.Duration
+	locator         Locator
 
-	vehicleToken string
-	snap         state.Snapshot
+	vehicleToken         string
+	snap                 state.Snapshot
+	loggedSignatureSkips map[int64]struct{}
 }
 
 // Option은 Machine 설정을 바꾼다.
@@ -85,10 +96,17 @@ func WithCheckInInterval(d time.Duration) Option {
 	}
 }
 
+// WithLocator는 체크인에서 사용할 위치 공급자를 지정한다.
+func WithLocator(locator Locator) Option {
+	return func(m *Machine) {
+		m.locator = locator
+	}
+}
+
 // New는 Machine을 만든다. identity와 enrollmentKey는 (재)등록에 쓰고, 등록으로
 // 받은 차량 토큰은 메모리에만 두며 저장하지 않는다. logger가 nil이면 아무것도
 // 하지 않는 로거를 쓴다.
-func New(ota OTAClient, dl Downloader, inst Installer, store StateStore, logger *zap.Logger, identity VehicleIdentity, enrollmentKey string, opts ...Option) *Machine {
+func New(ota OTAClient, dl Downloader, inst Installer, store StateStore, verifier SignatureVerifier, logger *zap.Logger, identity VehicleIdentity, enrollmentKey string, opts ...Option) *Machine {
 	if logger == nil {
 		logger = zap.NewNop()
 	}
@@ -97,6 +115,7 @@ func New(ota OTAClient, dl Downloader, inst Installer, store StateStore, logger 
 		downloader:      dl,
 		installer:       inst,
 		store:           store,
+		verifier:        verifier,
 		logger:          logger,
 		identity:        identity,
 		enrollmentKey:   enrollmentKey,
@@ -123,6 +142,7 @@ func (m *Machine) Run(ctx context.Context, initialVersion string) error {
 		return fmt.Errorf("load state: %w", err)
 	}
 	m.snap = snap
+	m.loggedSignatureSkips = make(map[int64]struct{})
 
 	if err := m.register(ctx); err != nil {
 		return fmt.Errorf("register vehicle: %w", err)
@@ -187,7 +207,19 @@ func (m *Machine) tick(ctx context.Context) time.Duration {
 // (이슈 #12: "상태 전이는 다음 상태를 먼저 저장한 뒤 동작합니다"). 도중의
 // 실패는 결과로 기록하고 IDLE로 돌아간다. 일시적 실패는 상태를 바꾸지 않아
 // 다음 체크인 주기에 처음부터 다시 시도한다.
-func (m *Machine) performUpdate(ctx context.Context, campaignID string) {
+func (m *Machine) performUpdate(ctx context.Context, campaignID int64) {
+	if rejection, rejected := m.snap.SignatureRejections[campaignID]; rejected &&
+		(rejection.MissingKeyID == "" || !m.verifier.HasKey(rejection.MissingKeyID)) {
+		if _, logged := m.loggedSignatureSkips[campaignID]; !logged {
+			m.logger.Info("skipping campaign after firmware signature rejection",
+				zap.Int64("campaign_id", campaignID),
+				zap.String("failure_reason", string(state.FailureSignatureInvalid)),
+				zap.String("missing_key_id", rejection.MissingKeyID),
+			)
+			m.loggedSignatureSkips[campaignID] = struct{}{}
+		}
+		return
+	}
 	manifest, outcome, err := m.fetchManifest(ctx, campaignID)
 	switch outcome {
 	case manifestNotTarget:
@@ -212,74 +244,57 @@ func (m *Machine) performUpdate(ctx context.Context, campaignID string) {
 			return
 		}
 		if errors.Is(dlErr, errAbortManifestError) {
-			m.logger.Warn("refresh manifest after cdn url rejection failed, retrying next cycle", zap.Error(dlErr))
+			m.logger.Warn("refresh manifest failed, retrying next cycle", zap.Error(dlErr))
 			return
 		}
-		reason, detail := classifyDownloadFailure(dlErr)
-		m.recordFailure(ctx, manifest.CampaignID, reason, detail)
+		m.recordFailure(ctx, manifest.CampaignID, result.edgeID, downloadFailureReason(dlErr), dlErr.Error())
 		return
 	}
 
+	pending := &state.PendingUpdate{
+		CampaignID:    manifest.CampaignID,
+		TargetVersion: manifest.TargetVersion,
+		EdgeID:        result.edgeID,
+		Verification: &state.FirmwareVerification{
+			Size:      result.Size,
+			SHA256:    result.SHA256,
+			Signature: manifest.Signature,
+			KeyID:     manifest.KeyID,
+		},
+	}
+	if !m.verifySignature(ctx, pending, result.Size, result.SHA256) {
+		return
+	}
+	if !m.canInstallVersion(ctx, pending) {
+		return
+	}
 	installing := m.snap
 	installing.Status = state.StatusInstalling
+	installing.PendingUpdate = pending
+	if _, rejected := installing.SignatureRejections[campaignID]; rejected {
+		installing.SignatureRejections = maps.Clone(installing.SignatureRejections)
+		delete(installing.SignatureRejections, campaignID)
+	}
 	if !m.save(ctx, installing) {
 		return
 	}
 
-	m.finishInstall(ctx, manifest.CampaignID, manifest.TargetVersion, result.Path)
+	m.finishInstall(ctx, pending, result.Path)
 }
 
-// resumeInstall은 다운로드를 마친 뒤 설치 중에 재시작으로 중단된 업데이트의
-// Install을 다시 실행한다 (이슈 #12: "INSTALLING은 설치 재수행").
-func (m *Machine) resumeInstall(ctx context.Context) {
-	pending := m.snap.PendingUpdate
-	sourcePath := m.downloader.Path(pending.CampaignID)
-	m.finishInstall(ctx, pending.CampaignID, pending.TargetVersion, sourcePath)
-}
-
-func (m *Machine) finishInstall(ctx context.Context, campaignID, targetVersion, sourcePath string) {
+func (m *Machine) finishInstall(ctx context.Context, pending *state.PendingUpdate, sourcePath string) {
 	_, err := m.installer.Install(ctx, sourcePath)
 	if err != nil {
 		reason, detail := classifyInstallFailure(err)
-		m.recordFailure(ctx, campaignID, reason, detail)
+		m.recordFailure(ctx, pending.CampaignID, pending.EdgeID, reason, detail)
 		return
 	}
-	m.recordSuccess(ctx, campaignID, targetVersion)
-}
-
-// errAbortManifestNotTarget과 errAbortManifestError는 downloadWithManifestRetry가
-// downloader.Download와 같은 시그니처의 에러 반환값 하나로 매니페스트 재요청
-// 결과를 알리게 해 준다.
-var (
-	errAbortManifestNotTarget = errors.New("manifest refresh: no longer an update target")
-	errAbortManifestError     = errors.New("manifest refresh failed")
-)
-
-// downloadWithManifestRetry는 manifest의 펌웨어를 다운로드한다. CDN이 서명
-// URL을 거부하면(downloader.ErrManifestExpired) 매니페스트를 한 번 새로 받아
-// 다시 다운로드한다 (이슈 #12: "CDN URL 거부 시 매니페스트 재요청 후
-// 재다운로드"). 이때 호출자가 (바뀌었을 수 있는) CampaignID/TargetVersion을
-// 이어서 써야 하므로 *manifest를 새 매니페스트로 덮어쓴다.
-func (m *Machine) downloadWithManifestRetry(ctx context.Context, manifest *otaclient.Manifest) (downloader.Result, error) {
-	result, err := m.downloader.Download(ctx, manifest.CampaignID, manifest.DownloadURL, manifest.FileSize, manifest.SHA256)
-	if err == nil || !errors.Is(err, downloader.ErrManifestExpired) {
-		return result, err
-	}
-
-	fresh, outcome, mErr := m.fetchManifest(ctx, manifest.CampaignID)
-	switch outcome {
-	case manifestNotTarget:
-		return downloader.Result{}, errAbortManifestNotTarget
-	case manifestError:
-		return downloader.Result{}, fmt.Errorf("%w: %w", errAbortManifestError, mErr)
-	}
-	*manifest = fresh
-
-	return m.downloader.Download(ctx, manifest.CampaignID, manifest.DownloadURL, manifest.FileSize, manifest.SHA256)
+	m.recordSuccess(ctx, pending)
 }
 
 // manifestOutcome은 매니페스트 조회 결과를 분류해, 호출자가 "더 이상 대상
-// 아님"(flow.md ⑤: 404/409/410)과 재시도할 만한 일시적 실패를 구분하게 한다.
+// 아님"(flow.md ⑤: 404/409/410, 일시 중지 409 CAMPAIGN_PAUSED 포함)과
+// 재시도할 만한 일시적 실패를 구분하게 한다.
 type manifestOutcome int
 
 const (
@@ -288,7 +303,7 @@ const (
 	manifestError
 )
 
-func (m *Machine) fetchManifest(ctx context.Context, campaignID string) (otaclient.Manifest, manifestOutcome, error) {
+func (m *Machine) fetchManifest(ctx context.Context, campaignID int64) (otaclient.Manifest, manifestOutcome, error) {
 	manifest, err := m.getManifest(ctx, campaignID)
 	if err == nil {
 		return manifest, manifestOK, nil
@@ -297,7 +312,7 @@ func (m *Machine) fetchManifest(ctx context.Context, campaignID string) (otaclie
 	var apiErr *otaclient.APIError
 	if errors.As(err, &apiErr) {
 		switch apiErr.Code {
-		case otaclient.CodeCampaignNotFound, otaclient.CodeNotUpdateTarget, otaclient.CodeCampaignInactive:
+		case otaclient.CodeCampaignNotFound, otaclient.CodeNotUpdateTarget, otaclient.CodeCampaignInactive, otaclient.CodeCampaignPaused:
 			return otaclient.Manifest{}, manifestNotTarget, nil
 		}
 	}
@@ -306,41 +321,45 @@ func (m *Machine) fetchManifest(ctx context.Context, campaignID string) (otaclie
 
 // recordFailure는 실패한 업데이트 결과를 저장하고 IDLE로 돌아가, 다음
 // 체크인에서 실패를 보고할 수 있게 한다.
-func (m *Machine) recordFailure(ctx context.Context, campaignID string, reason state.FailureReason, detail string) {
-	next := state.Snapshot{
-		VehicleID:      m.snap.VehicleID,
-		Status:         state.StatusIdle,
-		CurrentVersion: m.snap.CurrentVersion,
-		LastUpdate: &state.LastUpdate{
-			CampaignID:    campaignID,
-			Result:        state.ResultFailed,
-			FailureReason: reason,
-			FailureDetail: detail,
-			FinishedAt:    time.Now(),
-		},
+func (m *Machine) recordFailure(ctx context.Context, campaignID int64, edgeID string, reason state.FailureReason, detail string) {
+	m.save(ctx, m.failedUpdate(campaignID, edgeID, reason, detail))
+}
+
+func (m *Machine) failedUpdate(campaignID int64, edgeID string, reason state.FailureReason, detail string) state.Snapshot {
+	next := m.snap
+	next.Status = state.StatusIdle
+	next.PendingUpdate = nil
+	next.LastUpdate = &state.LastUpdate{
+		CampaignID:    campaignID,
+		Result:        state.ResultFailed,
+		FailureReason: reason,
+		FailureDetail: detail,
+		EdgeID:        edgeID,
+		FinishedAt:    time.Now(),
 	}
-	m.save(ctx, next)
+	return next
 }
 
 // recordSuccess는 성공한 업데이트 결과를 저장하고 새 버전의 IDLE로 돌아가,
 // 다음 체크인에서 성공을 보고할 수 있게 한다.
-func (m *Machine) recordSuccess(ctx context.Context, campaignID, targetVersion string) {
-	next := state.Snapshot{
-		VehicleID:      m.snap.VehicleID,
-		Status:         state.StatusIdle,
-		CurrentVersion: targetVersion,
-		LastUpdate: &state.LastUpdate{
-			CampaignID: campaignID,
-			Result:     state.ResultSucceeded,
-			FinishedAt: time.Now(),
-		},
+func (m *Machine) recordSuccess(ctx context.Context, pending *state.PendingUpdate) {
+	next := m.snap
+	next.Status = state.StatusIdle
+	next.CurrentVersion = pending.TargetVersion
+	next.PendingUpdate = nil
+	next.LastUpdate = &state.LastUpdate{
+		CampaignID: pending.CampaignID,
+		Result:     state.ResultSucceeded,
+		EdgeID:     pending.EdgeID,
+		FinishedAt: time.Now(),
 	}
 	m.save(ctx, next)
 }
 
-// backToIdle은 결과를 기록하지 않고 진행 중인 업데이트를 지운다. 차량이 더
-// 이상 대상이 아닌 경우에 쓴다 (flow.md ⑤: 404/409/410은 실패 결과 없이 바로
-// IDLE).
+// backToIdle은 결과를 기록하지 않고 진행 중인 업데이트를 지운다. 차량이 지금
+// 대상이 아닌 경우에 쓴다 (flow.md ⑤: 404/409/410은 실패 결과 없이 바로
+// IDLE). 일시 중지(409 CAMPAIGN_PAUSED)도 여기로 오며, 재개되면 같은 캠페인이
+// 다시 대상이 된다.
 func (m *Machine) backToIdle(ctx context.Context) {
 	next := m.snap
 	next.Status = state.StatusIdle
@@ -367,6 +386,7 @@ func (m *Machine) register(ctx context.Context) error {
 		Model:          m.identity.Model,
 		HWVersion:      m.identity.HWVersion,
 		Region:         m.identity.Region,
+		Factory:        m.identity.Factory,
 		CurrentVersion: m.snap.CurrentVersion,
 	})
 	if err != nil {
@@ -393,19 +413,29 @@ func (m *Machine) callWithReregister(ctx context.Context, call func() error) err
 }
 
 func (m *Machine) checkIn(ctx context.Context) (otaclient.CheckInResponse, error) {
+	req := otaclient.CheckInRequest{
+		CurrentVersion: m.snap.CurrentVersion,
+		LastUpdate:     toAPILastUpdate(m.snap.LastUpdate),
+	}
+	if m.locator != nil {
+		if coordinates, ok := m.locator.Locate(time.Now()); ok {
+			req.Location = &otaclient.Location{
+				Latitude:  coordinates.Latitude,
+				Longitude: coordinates.Longitude,
+			}
+		}
+	}
+
 	var resp otaclient.CheckInResponse
 	err := m.callWithReregister(ctx, func() error {
 		var innerErr error
-		resp, innerErr = m.ota.CheckIn(ctx, m.identity.VehicleID, m.vehicleToken, otaclient.CheckInRequest{
-			CurrentVersion: m.snap.CurrentVersion,
-			LastUpdate:     toAPILastUpdate(m.snap.LastUpdate),
-		})
+		resp, innerErr = m.ota.CheckIn(ctx, m.identity.VehicleID, m.vehicleToken, req)
 		return innerErr
 	})
 	return resp, err
 }
 
-func (m *Machine) getManifest(ctx context.Context, campaignID string) (otaclient.Manifest, error) {
+func (m *Machine) getManifest(ctx context.Context, campaignID int64) (otaclient.Manifest, error) {
 	var resp otaclient.Manifest
 	err := m.callWithReregister(ctx, func() error {
 		var innerErr error
@@ -424,18 +454,9 @@ func toAPILastUpdate(last *state.LastUpdate) *otaclient.LastUpdate {
 		Result:        string(last.Result),
 		FailureReason: string(last.FailureReason),
 		FailureDetail: last.FailureDetail,
+		EdgeID:        last.EdgeID,
 		FinishedAt:    last.FinishedAt,
 	}
-}
-
-// classifyDownloadFailure는 다운로더 실패를 에이전트의 실패 사유(flow.md ④의
-// 표)와 사람이 읽을 상세 내용으로 바꾼다.
-func classifyDownloadFailure(err error) (state.FailureReason, string) {
-	var dlErr *downloader.Error
-	if errors.As(err, &dlErr) && dlErr.Reason == downloader.FailureHashMismatch {
-		return state.FailureHashMismatch, dlErr.Error()
-	}
-	return state.FailureDownloadFailed, err.Error()
 }
 
 // classifyInstallFailure는 설치기 실패를 에이전트의 실패 사유(flow.md ④의

@@ -34,33 +34,53 @@ const (
 type FailureReason string
 
 const (
-	FailureDownloadFailed FailureReason = "DOWNLOAD_FAILED"
-	FailureHashMismatch   FailureReason = "HASH_MISMATCH"
-	FailureInstallFailed  FailureReason = "INSTALL_FAILED"
+	FailureDownloadFailed    FailureReason = "DOWNLOAD_FAILED"
+	FailureHashMismatch      FailureReason = "HASH_MISMATCH"
+	FailureInstallFailed     FailureReason = "INSTALL_FAILED"
+	FailureSignatureInvalid  FailureReason = "SIGNATURE_INVALID"
+	FailureDowngradeRejected FailureReason = "DOWNGRADE_REJECTED"
 )
 
 // PendingUpdate는 다운로드 또는 설치 중인 캠페인을 식별합니다.
 type PendingUpdate struct {
-	CampaignID    string `json:"campaign_id"`
-	TargetVersion string `json:"target_version"`
+	CampaignID    int64                 `json:"campaign_id"`
+	TargetVersion string                `json:"target_version"`
+	EdgeID        string                `json:"edge_id,omitempty"`
+	Verification  *FirmwareVerification `json:"verification,omitempty"`
+}
+
+// FirmwareVerification은 설치를 재개할 때 다시 검증할 펌웨어의 정보다.
+type FirmwareVerification struct {
+	Size      int64  `json:"size"`
+	SHA256    string `json:"sha256"`
+	Signature string `json:"signature"`
+	KeyID     string `json:"key_id"`
 }
 
 // LastUpdate는 가장 최근의 업데이트 결과이며, 다음 체크인에서 보고되고 서버가 확인하면 지워집니다.
 type LastUpdate struct {
-	CampaignID    string        `json:"campaign_id"`
+	CampaignID    int64         `json:"campaign_id"`
 	Result        Result        `json:"result"`
 	FailureReason FailureReason `json:"failure_reason,omitempty"`
 	FailureDetail string        `json:"failure_detail,omitempty"`
+	EdgeID        string        `json:"edge_id,omitempty"`
 	FinishedAt    time.Time     `json:"finished_at"`
+}
+
+// SignatureRejection은 캠페인의 서명 검증 실패를 기록한다.
+// MissingKeyID가 비어 있으면 해당 캠페인은 다시 시도하지 않는다.
+type SignatureRejection struct {
+	MissingKeyID string `json:"missing_key_id,omitempty"`
 }
 
 // Snapshot은 차량 에이전트의 지속적인 수명 주기 상태입니다.
 type Snapshot struct {
-	VehicleID      string         `json:"vehicle_id"`
-	Status         Status         `json:"status"`
-	CurrentVersion string         `json:"current_version"`
-	PendingUpdate  *PendingUpdate `json:"pending_update,omitempty"`
-	LastUpdate     *LastUpdate    `json:"last_update,omitempty"`
+	VehicleID           string                       `json:"vehicle_id"`
+	Status              Status                       `json:"status"`
+	CurrentVersion      string                       `json:"current_version"`
+	PendingUpdate       *PendingUpdate               `json:"pending_update,omitempty"`
+	LastUpdate          *LastUpdate                  `json:"last_update,omitempty"`
+	SignatureRejections map[int64]SignatureRejection `json:"signature_rejections,omitempty"`
 }
 
 // Store는 단일 차량의 Snapshot을 DATA_DIR/state.json에서 읽고 씁니다.
@@ -79,8 +99,6 @@ func NewStore(dataDir, vehicleID string) *Store {
 
 // Load는 지속적인 Snapshot을 읽습니다. 아직 상태 파일이 없으면 StatusIdle에서 initialVersion으로 초기화하고 저장합니다.
 // Load는 Store의 구성된 차량 ID와 일치하지 않는 Snapshot을 반환하지 않습니다.
-// Save는 snap을 검증하고 원자적으로 저장합니다: DATA_DIR에 임시 파일을 쓰고 state.json 위로 이름을 바꿉니다.
-
 func (s *Store) Load(ctx context.Context, initialVersion string) (Snapshot, error) {
 	if err := ctx.Err(); err != nil {
 		return Snapshot{}, err
@@ -118,7 +136,6 @@ func (s *Store) Load(ctx context.Context, initialVersion string) (Snapshot, erro
 }
 
 // Save는 snap을 검증하고 원자적으로 저장합니다: DATA_DIR에 임시 파일을 쓰고 state.json 위로 이름을 바꿉니다.
-
 func (s *Store) Save(ctx context.Context, snap Snapshot) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -185,18 +202,19 @@ func validatePendingUpdate(status Status, pending *PendingUpdate) error {
 	if pending == nil {
 		return fmt.Errorf("상태 %q: pending_update는 필수입니다.", status)
 	}
-	if pending.CampaignID == "" {
-		return fmt.Errorf("pending_update.campaign_id는 필수입니다.")
+	if pending.CampaignID <= 0 {
+		return fmt.Errorf("pending_update.campaign_id는 양수여야 합니다.")
 	}
-	if pending.TargetVersion == "" {
+	// 다운로드 중에는 매니페스트의 버전을 그대로 저장한다. 버전은 서명 검증 후에 판단한다.
+	if status == StatusInstalling && pending.TargetVersion == "" {
 		return fmt.Errorf("pending_update.target_version은 필수입니다.")
 	}
 	return nil
 }
 
 func validateLastUpdate(last *LastUpdate) error {
-	if last.CampaignID == "" {
-		return fmt.Errorf("last_update.campaign_id는 필수입니다.")
+	if last.CampaignID <= 0 {
+		return fmt.Errorf("last_update.campaign_id는 양수여야 합니다.")
 	}
 	if last.FinishedAt.IsZero() {
 		return fmt.Errorf("last_update.finished_at은 필수입니다.")
@@ -209,9 +227,10 @@ func validateLastUpdate(last *LastUpdate) error {
 		}
 	case ResultFailed:
 		switch last.FailureReason {
-		case FailureDownloadFailed, FailureHashMismatch, FailureInstallFailed:
+		case FailureDownloadFailed, FailureHashMismatch, FailureInstallFailed, FailureSignatureInvalid, FailureDowngradeRejected:
 		default:
-			return fmt.Errorf("last_update.failure_reason %q: must be one of %s, %s, %s", last.FailureReason, FailureDownloadFailed, FailureHashMismatch, FailureInstallFailed)
+			return fmt.Errorf("last_update.failure_reason %q: must be one of %s, %s, %s, %s, %s",
+				last.FailureReason, FailureDownloadFailed, FailureHashMismatch, FailureInstallFailed, FailureSignatureInvalid, FailureDowngradeRejected)
 		}
 	default:
 		return fmt.Errorf("last_update.result %q: must be %s or %s", last.Result, ResultSucceeded, ResultFailed)

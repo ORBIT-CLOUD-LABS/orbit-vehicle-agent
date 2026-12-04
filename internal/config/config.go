@@ -3,13 +3,30 @@ package config
 
 import (
 	"fmt"
+	"math"
 	"net/url"
 	"regexp"
 	"strconv"
 	"time"
+
+	"github.com/ORBIT-CLOUD-LABS/orbit-vehicle-agent/internal/location"
 )
 
 var vehicleIDPattern = regexp.MustCompile(`^[A-Za-z0-9-]{1,64}$`)
+
+// LocationMode는 체크인에서 보고할 위치를 계산하는 방식이다.
+type LocationMode string
+
+const (
+	LocationFixed  LocationMode = "fixed"
+	LocationWander LocationMode = "wander"
+	LocationRoute  LocationMode = "route"
+)
+
+const (
+	defaultWanderRadiusKM = 1.0
+	defaultRouteSpeedKMH  = 90.0
+)
 
 // Config는 차량 에이전트의 검증된 시작 구성을 보유합니다.
 type Config struct {
@@ -17,16 +34,20 @@ type Config struct {
 	VehicleModel    string
 	HWVersion       string
 	Region          string
+	Factory         string
 	EnrollmentKey   string
 	OTAServerURL    string
 	CheckInInterval time.Duration
 	DataDir         string
 	InitialVersion  string
+	Location        *location.Coordinates
+	LocationMode    LocationMode
+	WanderRadiusKM  float64
+	RouteSpeedKMH   float64
 }
 
-// LoadFromEnv는 환경 변수를 읽고 Config를 반환합니다. 
+// Load는 getenv로 환경 변수를 읽어 검증한 Config를 반환합니다.
 // 필수 환경 변수가 없거나 잘못된 경우 오류를 반환합니다.
-
 func Load(getenv func(string) string) (Config, error) {
 	vehicleID, err := requireEnv(getenv, "VEHICLE_ID")
 	if err != nil {
@@ -47,6 +68,11 @@ func Load(getenv func(string) string) (Config, error) {
 	}
 
 	region, err := requireEnv(getenv, "REGION")
+	if err != nil {
+		return Config{}, err
+	}
+
+	factory, err := requireEnv(getenv, "FACTORY")
 	if err != nil {
 		return Config{}, err
 	}
@@ -83,17 +109,101 @@ func Load(getenv func(string) string) (Config, error) {
 		return Config{}, err
 	}
 
-	return Config{
+	coordinates, err := loadLocation(getenv)
+	if err != nil {
+		return Config{}, err
+	}
+
+	cfg := Config{
 		VehicleID:       vehicleID,
 		VehicleModel:    vehicleModel,
 		HWVersion:       hwVersion,
 		Region:          region,
+		Factory:         factory,
 		EnrollmentKey:   enrollmentKey,
 		OTAServerURL:    otaServerURL,
 		CheckInInterval: checkInInterval,
 		DataDir:         dataDir,
 		InitialVersion:  initialVersion,
-	}, nil
+		Location:        coordinates,
+	}
+	if err := cfg.loadLocationMode(getenv); err != nil {
+		return Config{}, err
+	}
+	return cfg, nil
+}
+
+func (c *Config) loadLocationMode(getenv func(string) string) error {
+	c.LocationMode = LocationMode(getenv("LOCATION_MODE"))
+	switch c.LocationMode {
+	case "", LocationFixed:
+		c.LocationMode = LocationFixed
+	case LocationWander:
+		if c.Location == nil {
+			return fmt.Errorf("LOCATION_MODE wander requires LATITUDE and LONGITUDE")
+		}
+		radius, err := loadPositiveFloat(getenv, "WANDER_RADIUS_KM", defaultWanderRadiusKM)
+		if err != nil {
+			return err
+		}
+		c.WanderRadiusKM = radius
+	case LocationRoute:
+		speed, err := loadPositiveFloat(getenv, "ROUTE_SPEED_KMH", defaultRouteSpeedKMH)
+		if err != nil {
+			return err
+		}
+		c.RouteSpeedKMH = speed
+	default:
+		return fmt.Errorf("LOCATION_MODE %q: must be fixed, wander, or route", c.LocationMode)
+	}
+	return nil
+}
+
+func loadPositiveFloat(getenv func(string) string, key string, fallback float64) (float64, error) {
+	raw := getenv(key)
+	if raw == "" {
+		return fallback, nil
+	}
+	value, err := strconv.ParseFloat(raw, 64)
+	if err != nil {
+		return 0, fmt.Errorf("parse %s: %w", key, err)
+	}
+	if value <= 0 || math.IsNaN(value) || math.IsInf(value, 0) {
+		return 0, fmt.Errorf("%s must be finite and positive", key)
+	}
+	return value, nil
+}
+
+func loadLocation(getenv func(string) string) (*location.Coordinates, error) {
+	latitude := getenv("LATITUDE")
+	longitude := getenv("LONGITUDE")
+	if latitude == "" && longitude == "" {
+		return nil, nil
+	}
+	if latitude == "" || longitude == "" {
+		return nil, fmt.Errorf("LATITUDE and LONGITUDE must be set together")
+	}
+
+	lat, err := parseCoordinate("LATITUDE", latitude, 90)
+	if err != nil {
+		return nil, err
+	}
+	lon, err := parseCoordinate("LONGITUDE", longitude, 180)
+	if err != nil {
+		return nil, err
+	}
+	return &location.Coordinates{Latitude: lat, Longitude: lon}, nil
+}
+
+func parseCoordinate(key, raw string, limit float64) (float64, error) {
+	value, err := strconv.ParseFloat(raw, 64)
+	if err != nil {
+		return 0, fmt.Errorf("parse %s: %w", key, err)
+	}
+	if math.IsNaN(value) || value < -limit || value > limit {
+		return 0, fmt.Errorf("%s must be between %g and %g", key, -limit, limit)
+	}
+	return value, nil
 }
 
 func requireEnv(getenv func(string) string, key string) (string, error) {
