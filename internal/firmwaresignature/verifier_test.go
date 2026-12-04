@@ -95,6 +95,8 @@ func TestNewVerifier_InvalidPublicKeys(t *testing.T) {
 func TestNew_EmbeddedPublicKeys(t *testing.T) {
 	verifier, err := New()
 	require.NoError(t, err)
+	// 서버(orbit-gitops ORBIT_SIGNING_PUBLICKEYS_V1)와 같은 키 버전이 내장되어 있어야 한다.
+	assert.True(t, verifier.HasKey("v1"))
 	for _, keyID := range []string{"test-v1", "test-v2"} {
 		assert.ErrorContains(t, verifier.Verify(keyID, "", Metadata{}), "unknown keyId: "+keyID)
 	}
