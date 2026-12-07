@@ -21,6 +21,8 @@ func TestSouthKorea_Contains(t *testing.T) {
 		{name: "yellow sea", point: Coordinates{Latitude: 36.00, Longitude: 125.50}, want: false},
 		{name: "korea strait", point: Coordinates{Latitude: 34.00, Longitude: 128.00}, want: false},
 		{name: "kaesong", point: Coordinates{Latitude: 37.97, Longitude: 126.55}, want: false},
+		{name: "north of dmz west", point: Coordinates{Latitude: 38.04, Longitude: 126.81}, want: false},
+		{name: "north of dmz east", point: Coordinates{Latitude: 38.34, Longitude: 128.12}, want: false},
 		{name: "pyongyang", point: Coordinates{Latitude: 39.02, Longitude: 125.75}, want: false},
 		{name: "tsushima", point: Coordinates{Latitude: 34.40, Longitude: 129.30}, want: false},
 	}
