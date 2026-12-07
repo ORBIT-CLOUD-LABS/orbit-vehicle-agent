@@ -42,6 +42,21 @@ func (r region) contains(point Coordinates) bool {
 	return false
 }
 
+// bounds는 영역 전체를 감싸는 가장 작은 위경도 사각형의 남서쪽과 북동쪽 꼭짓점을 반환한다.
+func (r region) bounds() (southWest, northEast Coordinates) {
+	southWest = r.polygons[0][0]
+	northEast = southWest
+	for _, polygon := range r.polygons {
+		for _, vertex := range polygon {
+			southWest.Latitude = min(southWest.Latitude, vertex.Latitude)
+			southWest.Longitude = min(southWest.Longitude, vertex.Longitude)
+			northEast.Latitude = max(northEast.Latitude, vertex.Latitude)
+			northEast.Longitude = max(northEast.Longitude, vertex.Longitude)
+		}
+	}
+	return southWest, northEast
+}
+
 // polygonContains는 점에서 동쪽으로 그은 반직선이 다각형의 변과 몇 번 만나는지 세어(ray casting) 홀수면 안으로
 // 판정한다. 위경도를 평면 좌표로 보므로 날짜변경선이나 극을 지나는 다각형에는 쓰지 않는다.
 func polygonContains(polygon []Coordinates, point Coordinates) bool {
