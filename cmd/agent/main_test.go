@@ -92,22 +92,19 @@ func testRunEndToEnd(t *testing.T, acceptsSignature bool, mode config.LocationMo
 			Location json.RawMessage `json:"location"`
 		}
 		assert.NoError(t, json.NewDecoder(r.Body).Decode(&req))
-		if mode == config.LocationWander || mode == config.LocationRoute || mode == config.LocationRoam {
+		// 움직이는 모드에서 car-0001이 출발하는 부근이다.
+		movingStarts := map[config.LocationMode]otaclient.Location{
+			config.LocationWander: {Latitude: 35.18, Longitude: 129.07},
+			// 전체 경로의 약 41%인 대전 부근이다.
+			config.LocationRoute: {Latitude: 36.35, Longitude: 127.38},
+			// 전라북도 서부다.
+			config.LocationRoam: {Latitude: 35.70, Longitude: 126.97},
+		}
+		if start, moving := movingStarts[mode]; moving {
 			var got *otaclient.Location
 			if assert.NoError(t, json.Unmarshal(req.Location, &got)) && assert.NotNil(t, got) {
-				switch mode {
-				case config.LocationWander:
-					assert.InDelta(t, 35.18, got.Latitude, 0.02)
-					assert.InDelta(t, 129.07, got.Longitude, 0.02)
-				case config.LocationRoute:
-					// car-0001은 전체 경로의 약 41%인 대전 부근에서 출발한다.
-					assert.InDelta(t, 36.35, got.Latitude, 0.02)
-					assert.InDelta(t, 127.38, got.Longitude, 0.02)
-				default:
-					// car-0001은 전라북도 서부에서 출발한다.
-					assert.InDelta(t, 35.70, got.Latitude, 0.02)
-					assert.InDelta(t, 126.97, got.Longitude, 0.02)
-				}
+				assert.InDelta(t, start.Latitude, got.Latitude, 0.02)
+				assert.InDelta(t, start.Longitude, got.Longitude, 0.02)
 				if previous := lastLocation.Swap(got); previous != nil {
 					assert.NotEqual(t, *previous, *got)
 				}
