@@ -375,8 +375,51 @@ func (m *Machine) save(ctx context.Context, snap state.Snapshot) bool {
 		m.logger.Warn("persist state failed, retrying next cycle", zap.Error(err))
 		return false
 	}
+	prev := m.snap
 	m.snap = snap
+	m.logTransition(prev, snap)
 	return true
+}
+
+// logTransition은 저장된 상태가 바뀐 지점을 Info 로그 한 줄로 남긴다. 상태
+// 파일만으로는 언제 무엇이 바뀌었는지 알 수 없어서, 부하 시험에서 차량
+// 흐름(다운로드 시작, 설치, 결과)을 로그로 따라갈 수 있게 한다.
+func (m *Machine) logTransition(prev, next state.Snapshot) {
+	if prev.Status != next.Status {
+		fields := []zap.Field{
+			zap.String("from", string(prev.Status)),
+			zap.String("to", string(next.Status)),
+			zap.String("current_version", next.CurrentVersion),
+		}
+		if p := next.PendingUpdate; p != nil {
+			fields = append(fields,
+				zap.Int64("campaign_id", p.CampaignID),
+				zap.String("target_version", p.TargetVersion),
+			)
+			if p.EdgeID != "" {
+				fields = append(fields, zap.String("edge_id", p.EdgeID))
+			}
+		}
+		m.logger.Info("state changed", fields...)
+	}
+	if next.LastUpdate != nil && next.LastUpdate != prev.LastUpdate {
+		u := next.LastUpdate
+		fields := []zap.Field{
+			zap.Int64("campaign_id", u.CampaignID),
+			zap.String("result", string(u.Result)),
+			zap.String("current_version", next.CurrentVersion),
+		}
+		if u.FailureReason != "" {
+			fields = append(fields, zap.String("failure_reason", string(u.FailureReason)))
+		}
+		if u.EdgeID != "" {
+			fields = append(fields, zap.String("edge_id", u.EdgeID))
+		}
+		m.logger.Info("update finished", fields...)
+	}
+	if prev.LastUpdate != nil && next.LastUpdate == nil {
+		m.logger.Info("update result reported", zap.Int64("campaign_id", prev.LastUpdate.CampaignID))
+	}
 }
 
 // register는 차량을 등록하고 받은 토큰을 메모리에 둔다.
@@ -393,6 +436,7 @@ func (m *Machine) register(ctx context.Context) error {
 		return err
 	}
 	m.vehicleToken = resp.VehicleToken
+	m.logger.Info("vehicle registered", zap.String("current_version", m.snap.CurrentVersion))
 	return nil
 }
 
