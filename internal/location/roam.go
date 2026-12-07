@@ -1,7 +1,6 @@
 package location
 
 import (
-	"crypto/sha256"
 	"encoding/binary"
 	"math"
 	"math/rand/v2"
@@ -34,7 +33,7 @@ type Roam struct {
 
 // NewRoam은 차량 ID로 출발 지점과 방향을 정한다. 같은 ID는 항상 같은 지점에서 같은 방향으로 출발한다.
 func NewRoam(speedKMH float64, vehicleID string, startedAt time.Time) *Roam {
-	hash := sha256.Sum256([]byte(vehicleID))
+	hash := vehicleHash(vehicleID)
 	rng := rand.New(rand.NewPCG(binary.BigEndian.Uint64(hash[:8]), binary.BigEndian.Uint64(hash[8:16])))
 	return &Roam{
 		rng:      rng,
@@ -84,21 +83,5 @@ func randomPointIn(rng *rand.Rand, area region) Coordinates {
 		if area.contains(point) {
 			return point
 		}
-	}
-}
-
-// destination은 from에서 heading 방향으로 대원을 따라 distanceKM만큼 간 지점이다.
-func destination(from Coordinates, heading, distanceKM float64) Coordinates {
-	angularDistance := distanceKM / earthRadiusKM
-	latSin, latCos := math.Sincos(from.Latitude * radiansPerDegree)
-	distSin, distCos := math.Sincos(angularDistance)
-	headingSin, headingCos := math.Sincos(heading)
-
-	toLatSin := latSin*distCos + latCos*distSin*headingCos
-	toLat := math.Asin(toLatSin)
-	lonDelta := math.Atan2(headingSin*distSin*latCos, distCos-latSin*toLatSin)
-	return Coordinates{
-		Latitude:  toLat / radiansPerDegree,
-		Longitude: wrapLongitude(from.Longitude + lonDelta/radiansPerDegree),
 	}
 }
