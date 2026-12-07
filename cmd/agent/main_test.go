@@ -43,6 +43,9 @@ func TestRun_EndToEnd(t *testing.T) {
 	t.Run("route position changes across check-ins", func(t *testing.T) {
 		testRunEndToEnd(t, true, config.LocationRoute, "", "")
 	})
+	t.Run("roam position changes across check-ins", func(t *testing.T) {
+		testRunEndToEnd(t, true, config.LocationRoam, "", "")
+	})
 }
 
 func testRunEndToEnd(t *testing.T, acceptsSignature bool, mode config.LocationMode, latitude, longitude string) {
@@ -89,16 +92,21 @@ func testRunEndToEnd(t *testing.T, acceptsSignature bool, mode config.LocationMo
 			Location json.RawMessage `json:"location"`
 		}
 		assert.NoError(t, json.NewDecoder(r.Body).Decode(&req))
-		if mode == config.LocationWander || mode == config.LocationRoute {
+		if mode == config.LocationWander || mode == config.LocationRoute || mode == config.LocationRoam {
 			var got *otaclient.Location
 			if assert.NoError(t, json.Unmarshal(req.Location, &got)) && assert.NotNil(t, got) {
-				if mode == config.LocationWander {
+				switch mode {
+				case config.LocationWander:
 					assert.InDelta(t, 35.18, got.Latitude, 0.02)
 					assert.InDelta(t, 129.07, got.Longitude, 0.02)
-				} else {
+				case config.LocationRoute:
 					// car-0001은 전체 경로의 약 41%인 대전 부근에서 출발한다.
 					assert.InDelta(t, 36.35, got.Latitude, 0.02)
 					assert.InDelta(t, 127.38, got.Longitude, 0.02)
+				default:
+					// car-0001은 전라북도 서부에서 출발한다.
+					assert.InDelta(t, 35.70, got.Latitude, 0.02)
+					assert.InDelta(t, 126.97, got.Longitude, 0.02)
 				}
 				if previous := lastLocation.Swap(got); previous != nil {
 					assert.NotEqual(t, *previous, *got)

@@ -107,6 +107,8 @@ func assemble(cfg config.Config, logger *zap.Logger, verifier machine.SignatureV
 			{Latitude: 35.18, Longitude: 129.07},
 		}
 		locator = location.NewRoute(waypoints, cfg.RouteSpeedKMH, cfg.VehicleID, time.Now())
+	case config.LocationRoam:
+		locator = location.NewRoam(cfg.RoamSpeedKMH, cfg.VehicleID, time.Now())
 	default:
 		if cfg.Location != nil {
 			locator = location.NewFixed(*cfg.Location)
