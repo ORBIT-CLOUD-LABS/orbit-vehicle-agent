@@ -21,11 +21,13 @@ const (
 	LocationFixed  LocationMode = "fixed"
 	LocationWander LocationMode = "wander"
 	LocationRoute  LocationMode = "route"
+	LocationRoam   LocationMode = "roam"
 )
 
 const (
 	defaultWanderRadiusKM = 1.0
 	defaultRouteSpeedKMH  = 90.0
+	defaultRoamSpeedKMH   = 90.0
 )
 
 // Config는 차량 에이전트의 검증된 시작 구성을 보유합니다.
@@ -44,6 +46,7 @@ type Config struct {
 	LocationMode    LocationMode
 	WanderRadiusKM  float64
 	RouteSpeedKMH   float64
+	RoamSpeedKMH    float64
 }
 
 // Load는 getenv로 환경 변수를 읽어 검증한 Config를 반환합니다.
@@ -153,8 +156,14 @@ func (c *Config) loadLocationMode(getenv func(string) string) error {
 			return err
 		}
 		c.RouteSpeedKMH = speed
+	case LocationRoam:
+		speed, err := loadPositiveFloat(getenv, "ROAM_SPEED_KMH", defaultRoamSpeedKMH)
+		if err != nil {
+			return err
+		}
+		c.RoamSpeedKMH = speed
 	default:
-		return fmt.Errorf("LOCATION_MODE %q: must be fixed, wander, or route", c.LocationMode)
+		return fmt.Errorf("LOCATION_MODE %q: must be fixed, wander, route, or roam", c.LocationMode)
 	}
 	return nil
 }
