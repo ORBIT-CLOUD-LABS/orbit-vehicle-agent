@@ -8,6 +8,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 
 	"github.com/ORBIT-CLOUD-LABS/orbit-vehicle-agent/internal/downloader"
 	"github.com/ORBIT-CLOUD-LABS/orbit-vehicle-agent/internal/firmwaresignature"
@@ -574,4 +575,64 @@ func TestMachine_Run_WithCheckInInterval_OverridesDefaultInterval(t *testing.T) 
 	err := runMachine(t, m, ctx, "1.0.0")
 	require.ErrorIs(t, err, context.Canceled)
 	assert.Len(t, ota.checkInCalls, 2)
+}
+
+// 부하 시험에서 차량 흐름을 로그로 따라갈 수 있게, 등록과 상태 전이, 업데이트
+// 결과를 Info 로그로 남긴다.
+func TestMachine_Run_LogsRegistrationTransitionsAndResult(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	ota := &fakeOTA{
+		registerResponses: []otaclient.RegisterResponse{{VehicleToken: "tok-1"}},
+		checkInResponses: []otaclient.CheckInResponse{
+			{UpdateTarget: true, CampaignID: 1, NextCheckInSeconds: 0},
+			{UpdateTarget: false, NextCheckInSeconds: 0},
+		},
+		manifestResponses: []otaclient.Manifest{{
+			CampaignID:    1,
+			TargetVersion: "1.1.0",
+			FileSize:      10,
+			SHA256:        "abc",
+			DownloadURL:   "https://cdn.example/cmp-1",
+		}},
+	}
+	ota.onCheckIn = func(n int) {
+		if n == 1 {
+			cancel()
+		}
+	}
+
+	dl := &fakeDownloader{results: []downloader.Result{{Path: "/data/downloads/1.bin", Size: 10}}}
+	inst := &fakeInstaller{results: []installer.Result{{Path: "/data/firmware/current.bin"}}}
+	store := &fakeStore{load: state.Snapshot{VehicleID: "v1", Status: state.StatusIdle, CurrentVersion: "1.0.0"}}
+	core, logs := observer.New(zap.InfoLevel)
+	m := machine.New(ota, dl, inst, store, &fakeSignatureVerifier{}, zap.New(core), testIdentity, "enroll-key", fastCheckIn)
+
+	err := runMachine(t, m, ctx, "1.0.0")
+	require.ErrorIs(t, err, context.Canceled)
+
+	type entry struct {
+		msg    string
+		fields map[string]any
+	}
+	var got []entry
+	for _, e := range logs.All() {
+		got = append(got, entry{msg: e.Message, fields: e.ContextMap()})
+	}
+	require.Len(t, got, 6)
+	assert.Equal(t, "vehicle registered", got[0].msg)
+	assert.Equal(t, "state changed", got[1].msg)
+	assert.Equal(t, "IDLE", got[1].fields["from"])
+	assert.Equal(t, "DOWNLOADING", got[1].fields["to"])
+	assert.Equal(t, int64(1), got[1].fields["campaign_id"])
+	assert.Equal(t, "1.1.0", got[1].fields["target_version"])
+	assert.Equal(t, "state changed", got[2].msg)
+	assert.Equal(t, "INSTALLING", got[2].fields["to"])
+	assert.Equal(t, "state changed", got[3].msg)
+	assert.Equal(t, "IDLE", got[3].fields["to"])
+	assert.Equal(t, "1.1.0", got[3].fields["current_version"])
+	assert.Equal(t, "update finished", got[4].msg)
+	assert.Equal(t, "SUCCEEDED", got[4].fields["result"])
+	assert.Equal(t, "update result reported", got[5].msg)
 }
