@@ -197,12 +197,13 @@ func TestLoad_Location(t *testing.T) {
 
 func TestLoad_LocationMode(t *testing.T) {
 	tests := []struct {
-		name       string
-		env        map[string]string
-		wantMode   config.LocationMode
-		wantRadius float64
-		wantSpeed  float64
-		wantError  string
+		name          string
+		env           map[string]string
+		wantMode      config.LocationMode
+		wantRadius    float64
+		wantSpeed     float64
+		wantRoamSpeed float64
+		wantError     string
 	}{
 		{name: "default mode", wantMode: config.LocationFixed},
 		{name: "explicit fixed", env: map[string]string{"LOCATION_MODE": "fixed"}, wantMode: config.LocationFixed},
@@ -217,6 +218,10 @@ func TestLoad_LocationMode(t *testing.T) {
 		{name: "negative speed", env: map[string]string{"LOCATION_MODE": "route", "ROUTE_SPEED_KMH": "-1"}, wantError: "ROUTE_SPEED_KMH"},
 		{name: "infinite speed", env: map[string]string{"LOCATION_MODE": "route", "ROUTE_SPEED_KMH": "+Inf"}, wantError: "ROUTE_SPEED_KMH"},
 		{name: "malformed speed", env: map[string]string{"LOCATION_MODE": "route", "ROUTE_SPEED_KMH": "fast"}, wantError: "ROUTE_SPEED_KMH"},
+		{name: "roam default", env: map[string]string{"LOCATION_MODE": "roam"}, wantMode: config.LocationRoam, wantRoamSpeed: 90},
+		{name: "roam custom", env: map[string]string{"LOCATION_MODE": "roam", "ROAM_SPEED_KMH": "40"}, wantMode: config.LocationRoam, wantRoamSpeed: 40},
+		{name: "roam ignores route speed", env: map[string]string{"LOCATION_MODE": "roam", "ROUTE_SPEED_KMH": "40"}, wantMode: config.LocationRoam, wantRoamSpeed: 90},
+		{name: "invalid roam speed", env: map[string]string{"LOCATION_MODE": "roam", "ROAM_SPEED_KMH": "0"}, wantError: "ROAM_SPEED_KMH"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -234,6 +239,7 @@ func TestLoad_LocationMode(t *testing.T) {
 			assert.Equal(t, tt.wantMode, cfg.LocationMode)
 			assert.Equal(t, tt.wantRadius, cfg.WanderRadiusKM)
 			assert.Equal(t, tt.wantSpeed, cfg.RouteSpeedKMH)
+			assert.Equal(t, tt.wantRoamSpeed, cfg.RoamSpeedKMH)
 		})
 	}
 }
