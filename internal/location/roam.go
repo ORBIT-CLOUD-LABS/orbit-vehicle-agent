@@ -15,6 +15,9 @@ const (
 	roamMaxTurnRadians = math.Pi / 6
 	// roamMaxDetours는 다음 지점이 육지 밖일 때 새 방향을 다시 고르는 최대 횟수다. 모두 실패하면 그 걸음은 제자리에 머문다.
 	roamMaxDetours = 16
+	// roamMaxTravelKM는 Locate 한 번에 가는 최대 거리다. 남한을 여러 번 오갈 만큼 길어 무작위 위치로는 차이가 없고,
+	// 속도가 매우 크거나 호출 간격이 매우 길어도 걸음 수가 이 값/roamStepKM를 넘지 않는다.
+	roamMaxTravelKM = 10_000.0
 )
 
 // Roam은 남한 육지 안의 무작위 지점에서 출발해 진행 방향을 조금씩 무작위로 틀며 계속 돌아다니는 위치 공급자다.
@@ -47,7 +50,7 @@ func (r *Roam) Locate(at time.Time) (Coordinates, bool) {
 	if !at.After(r.movedAt) {
 		return r.position, true
 	}
-	remainingKM := at.Sub(r.movedAt).Hours() * r.speedKMH
+	remainingKM := min(at.Sub(r.movedAt).Hours()*r.speedKMH, roamMaxTravelKM)
 	r.movedAt = at
 	for remainingKM > 0 {
 		stepKM := min(remainingKM, roamStepKM)

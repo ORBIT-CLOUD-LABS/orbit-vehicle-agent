@@ -62,6 +62,16 @@ func TestRoam_LocateDoesNotMoveBackInTime(t *testing.T) {
 	assert.Equal(t, moved, again)
 }
 
+func TestRoam_LocateCapsTravelPerCall(t *testing.T) {
+	startedAt := time.Unix(0, 0)
+	// 1e18km/h로 1시간이면 1km씩 빼도 남은 거리가 줄지 않아, 상한이 없으면 끝나지 않는다.
+	roam := NewRoam(1e18, "car-0001", startedAt)
+
+	got, ok := roam.Locate(startedAt.Add(time.Hour))
+	require.True(t, ok)
+	assert.True(t, southKorea.contains(got))
+}
+
 func TestRoam_LocateStaysInsideSouthKorea(t *testing.T) {
 	tests := []struct {
 		name     string
