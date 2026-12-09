@@ -276,8 +276,10 @@ func TestDownloader_Clear(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			d := downloader.New(t.TempDir(), nil)
 			downloadsDir := filepath.Dir(d.Path(1))
-			for _, name := range tt.files {
+			if tt.files != nil {
 				require.NoError(t, os.MkdirAll(downloadsDir, 0o750))
+			}
+			for _, name := range tt.files {
 				require.NoError(t, os.WriteFile(filepath.Join(downloadsDir, name), []byte("firmware"), 0o600))
 			}
 

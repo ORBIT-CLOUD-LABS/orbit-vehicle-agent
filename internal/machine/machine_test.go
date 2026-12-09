@@ -197,24 +197,21 @@ func TestMachine_Run_SuccessfulUpdateFlow(t *testing.T) {
 }
 
 // 다운로드 파일 정리 (#70): 시작할 때 IDLE이면 한 번, 업데이트가 끝나 IDLE을
-// 저장한 뒤 한 번 지운다. 결과가 성공이든 실패든 같다. IDLE 저장에 실패하면
-// 재개할 수 있게 지우지 않고, 지우지 못해도 결과는 그대로 둔다.
+// 저장한 뒤 한 번 지운다. 결과가 성공이든 실패든 같고, 지우지 못해도 결과는
+// 그대로 둔다.
 func TestMachine_Run_ClearsDownloadsAfterSavingIdle(t *testing.T) {
 	tests := []struct {
 		name             string
 		downloadErr      error
 		installErr       error
-		failIdleSave     bool
 		clearErr         error
 		wantResult       state.Result
 		wantClearedAfter []int // Clear를 호출했을 때까지 저장된 스냅샷 수
-		wantWarns        int
 	}{
 		{name: "설치 성공", wantResult: state.ResultSucceeded, wantClearedAfter: []int{0, 3}},
 		{name: "설치 실패", installErr: &installer.Error{Reason: installer.FailureInstallFailed, Err: errBoom}, wantResult: state.ResultFailed, wantClearedAfter: []int{0, 3}},
 		{name: "다운로드 실패", downloadErr: &downloader.Error{Reason: downloader.FailureDownloadFailed, Err: errBoom}, wantResult: state.ResultFailed, wantClearedAfter: []int{0, 2}},
-		{name: "결과 저장 실패 시 정리하지 않음", failIdleSave: true, wantClearedAfter: []int{0}, wantWarns: 1},
-		{name: "정리 실패는 경고만 남김", clearErr: errBoom, wantResult: state.ResultSucceeded, wantClearedAfter: []int{0, 3}, wantWarns: 2},
+		{name: "정리 실패는 경고만 남김", clearErr: errBoom, wantResult: state.ResultSucceeded, wantClearedAfter: []int{0, 3}},
 	}
 
 	for _, tt := range tests {
@@ -236,9 +233,6 @@ func TestMachine_Run_ClearsDownloadsAfterSavingIdle(t *testing.T) {
 			}
 			inst := &fakeInstaller{errs: []error{tt.installErr}}
 			store := &fakeStore{load: state.Snapshot{VehicleID: "v1", Status: state.StatusIdle, CurrentVersion: "1.0.0"}}
-			if tt.failIdleSave {
-				store.failSave = func(snap state.Snapshot) bool { return snap.Status == state.StatusIdle }
-			}
 			var clearedAfter []int
 			dl.onClear = func() { clearedAfter = append(clearedAfter, len(store.saves)) }
 			core, logs := observer.New(zap.WarnLevel)
@@ -248,18 +242,47 @@ func TestMachine_Run_ClearsDownloadsAfterSavingIdle(t *testing.T) {
 			require.ErrorIs(t, err, context.Canceled)
 
 			assert.Equal(t, tt.wantClearedAfter, clearedAfter)
-			assert.Equal(t, tt.wantWarns, logs.Len())
+			wantWarns := 0
+			if tt.clearErr != nil {
+				wantWarns = len(tt.wantClearedAfter) // 정리할 때마다 경고 한 줄
+			}
+			assert.Equal(t, wantWarns, logs.FilterMessage("remove downloaded firmware failed").Len())
 			final, ok := store.lastSave()
 			require.True(t, ok)
-			if tt.failIdleSave {
-				assert.Equal(t, state.StatusInstalling, final.Status, "저장에 실패하면 재개할 수 있게 INSTALLING에 남아야 한다")
-				return
-			}
 			assert.Equal(t, state.StatusIdle, final.Status)
 			require.NotNil(t, final.LastUpdate)
 			assert.Equal(t, tt.wantResult, final.LastUpdate.Result)
 		})
 	}
+}
+
+// 다운로드 파일 정리 (#70): IDLE 저장에 실패하면 INSTALLING에서 재개할 수
+// 있게 다운로드 파일을 지우지 않는다.
+func TestMachine_Run_IdleSaveFailure_KeepsDownloads(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	ota := &fakeOTA{
+		registerResponses: []otaclient.RegisterResponse{{VehicleToken: "tok-1"}},
+		checkInResponses:  []otaclient.CheckInResponse{{UpdateTarget: true, CampaignID: 1, NextCheckInSeconds: 0}},
+		manifestResponses: []otaclient.Manifest{{CampaignID: 1, TargetVersion: "1.1.0", FileSize: 10, SHA256: "abc", DownloadURL: "https://cdn.example/cmp-1"}},
+	}
+	ota.onCheckIn = func(int) { cancel() }
+
+	dl := &fakeDownloader{results: []downloader.Result{{Path: "/data/downloads/1.bin", Size: 10}}}
+	store := &fakeStore{
+		load:     state.Snapshot{VehicleID: "v1", Status: state.StatusIdle, CurrentVersion: "1.0.0"},
+		failSave: func(snap state.Snapshot) bool { return snap.Status == state.StatusIdle },
+	}
+	m := machine.New(ota, dl, &fakeInstaller{}, store, &fakeSignatureVerifier{}, zap.NewNop(), testIdentity, "enroll-key", fastCheckIn)
+
+	err := runMachine(t, m, ctx, "1.0.0")
+	require.ErrorIs(t, err, context.Canceled)
+
+	assert.Equal(t, 1, dl.clearCalls, "시작할 때 한 번만 지우고, 저장에 실패한 결과 뒤에는 지우지 않아야 한다")
+	final, ok := store.lastSave()
+	require.True(t, ok)
+	assert.Equal(t, state.StatusInstalling, final.Status, "저장에 실패하면 재개할 수 있게 INSTALLING에 남아야 한다")
 }
 
 // DOWNLOAD-REQ-001: 다운로드 실패는 DOWNLOAD_FAILED로 저장하고 IDLE로 돌아간다.
