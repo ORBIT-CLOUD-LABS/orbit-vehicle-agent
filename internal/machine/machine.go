@@ -41,6 +41,7 @@ type Locator interface {
 type Downloader interface {
 	Download(ctx context.Context, campaignID int64, downloadURL string, fileSize int64, expectedSHA256 string) (downloader.Result, error)
 	Path(campaignID int64) string
+	Clear(ctx context.Context) error
 }
 
 // Installer는 상태 머신이 호출하는 installer.Installer의 메서드 집합이다.
@@ -341,7 +342,9 @@ func (m *Machine) failedUpdate(campaignID int64, edgeID string, reason state.Fai
 }
 
 // recordSuccess는 성공한 업데이트 결과를 저장하고 새 버전의 IDLE로 돌아가,
-// 다음 체크인에서 성공을 보고할 수 있게 한다.
+// 다음 체크인에서 성공을 보고할 수 있게 한다. 저장한 뒤에는 다운로드 파일을
+// 지워 차량에 설치된 펌웨어 하나만 남긴다. 저장 전에 지우면, 저장에 실패해
+// INSTALLING에서 재개할 때 다시 검증할 파일이 없다.
 func (m *Machine) recordSuccess(ctx context.Context, pending *state.PendingUpdate) {
 	next := m.snap
 	next.Status = state.StatusIdle
@@ -353,7 +356,12 @@ func (m *Machine) recordSuccess(ctx context.Context, pending *state.PendingUpdat
 		EdgeID:     pending.EdgeID,
 		FinishedAt: time.Now(),
 	}
-	m.save(ctx, next)
+	if !m.save(ctx, next) {
+		return
+	}
+	if err := m.downloader.Clear(ctx); err != nil {
+		m.logger.Warn("remove downloaded firmware failed", zap.Error(err))
+	}
 }
 
 // backToIdle은 결과를 기록하지 않고 진행 중인 업데이트를 지운다. 차량이 지금

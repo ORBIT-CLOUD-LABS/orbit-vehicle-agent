@@ -194,6 +194,63 @@ func TestMachine_Run_SuccessfulUpdateFlow(t *testing.T) {
 
 	assert.Equal(t, []int64{1}, dl.calls)
 	assert.Equal(t, []string{"/data/downloads/1.bin"}, inst.calls)
+	assert.Equal(t, 1, dl.clearCalls, "설치에 성공하면 다운로드 파일을 지워야 한다")
+}
+
+// 설치 성공 뒤 다운로드 파일 정리 (#70): 성공 결과를 저장한 뒤에만 지우고,
+// 지우지 못해도 업데이트 결과는 성공으로 둔다. 정상 정리는
+// TestMachine_Run_SuccessfulUpdateFlow가 확인한다.
+func TestMachine_Run_SuccessfulUpdate_ClearsDownloadsAfterSavingResult(t *testing.T) {
+	tests := []struct {
+		name           string
+		failResultSave bool
+		clearErr       error
+		wantWarn       string
+	}{
+		{name: "정리 실패는 경고만 남김", clearErr: errBoom, wantWarn: "remove downloaded firmware failed"},
+		{name: "성공 결과 저장 실패 시 정리하지 않음", failResultSave: true, wantWarn: "persist state failed, retrying next cycle"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			ota := &fakeOTA{
+				registerResponses: []otaclient.RegisterResponse{{VehicleToken: "tok-1"}},
+				checkInResponses:  []otaclient.CheckInResponse{{UpdateTarget: true, CampaignID: 1, NextCheckInSeconds: 0}},
+				manifestResponses: []otaclient.Manifest{{CampaignID: 1, TargetVersion: "1.1.0", FileSize: 10, SHA256: "abc", DownloadURL: "https://cdn.example/cmp-1"}},
+			}
+			ota.onCheckIn = func(int) { cancel() }
+
+			dl := &fakeDownloader{results: []downloader.Result{{Path: "/data/downloads/1.bin", Size: 10}}, clearErr: tt.clearErr}
+			inst := &fakeInstaller{results: []installer.Result{{Path: "/data/firmware/current.bin"}}}
+			store := &fakeStore{load: state.Snapshot{VehicleID: "v1", Status: state.StatusIdle, CurrentVersion: "1.0.0"}}
+			if tt.failResultSave {
+				store.failSave = func(snap state.Snapshot) bool {
+					return snap.LastUpdate != nil && snap.LastUpdate.Result == state.ResultSucceeded
+				}
+			}
+			core, logs := observer.New(zap.WarnLevel)
+			m := machine.New(ota, dl, inst, store, &fakeSignatureVerifier{}, zap.New(core), testIdentity, "enroll-key", fastCheckIn)
+
+			err := runMachine(t, m, ctx, "1.0.0")
+			require.ErrorIs(t, err, context.Canceled)
+
+			assert.Equal(t, 1, logs.FilterMessage(tt.wantWarn).Len())
+			final, ok := store.lastSave()
+			require.True(t, ok)
+			if tt.failResultSave {
+				assert.Zero(t, dl.clearCalls)
+				assert.Equal(t, state.StatusInstalling, final.Status, "저장에 실패하면 재개할 수 있게 INSTALLING에 남아야 한다")
+				return
+			}
+			assert.Equal(t, 1, dl.clearCalls)
+			require.NotNil(t, final.LastUpdate)
+			assert.Equal(t, state.ResultSucceeded, final.LastUpdate.Result)
+			assert.Equal(t, "1.1.0", final.CurrentVersion)
+		})
+	}
 }
 
 // DOWNLOAD-REQ-001: 다운로드 실패는 DOWNLOAD_FAILED로 저장하고 IDLE로 돌아간다.
@@ -276,6 +333,7 @@ func TestMachine_Run_InstallFailure_RecordsInstallFailed(t *testing.T) {
 	assert.Equal(t, "1.0.0", final.CurrentVersion)
 	require.NotNil(t, final.LastUpdate)
 	assert.Equal(t, state.FailureInstallFailed, final.LastUpdate.FailureReason)
+	assert.Zero(t, dl.clearCalls, "설치에 실패하면 다운로드 파일을 지우지 않는다")
 }
 
 // MANIFEST-REQ-001: 매니페스트 404/409/410과 일시 중지(409 CAMPAIGN_PAUSED)는
