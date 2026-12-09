@@ -82,10 +82,14 @@ type fakeDownloader struct {
 
 	clearErr   error
 	clearCalls int
+	onClear    func()
 }
 
 func (f *fakeDownloader) Clear(context.Context) error {
 	f.clearCalls++
+	if f.onClear != nil {
+		f.onClear()
+	}
 	return f.clearErr
 }
 
