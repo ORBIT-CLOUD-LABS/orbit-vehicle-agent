@@ -79,6 +79,18 @@ type fakeDownloader struct {
 	errs    []error
 	calls   []int64 // 호출된 campaignID 목록
 	path    string
+
+	clearErr   error
+	clearCalls int
+	onClear    func()
+}
+
+func (f *fakeDownloader) Clear(context.Context) error {
+	f.clearCalls++
+	if f.onClear != nil {
+		f.onClear()
+	}
+	return f.clearErr
 }
 
 func (f *fakeDownloader) Download(_ context.Context, campaignID int64, _ string, _ int64, _ string) (downloader.Result, error) {
@@ -130,12 +142,12 @@ func (f *fakeInstaller) Install(_ context.Context, sourcePath string) (installer
 
 // fakeStore는 machine.StateStore의 손으로 만든 테스트 대역이다. Load는
 // initialVersion을 무시하고 load를 그대로 반환한다(테스트가 머신의 시작
-// 스냅샷을 직접 정한다).
+// 스냅샷을 직접 정한다). failSave가 true를 반환하는 스냅샷은 저장에 실패한다.
 type fakeStore struct {
-	load    state.Snapshot
-	loadErr error
-	saveErr error
-	saves   []state.Snapshot
+	load     state.Snapshot
+	loadErr  error
+	failSave func(snap state.Snapshot) bool
+	saves    []state.Snapshot
 }
 
 func (f *fakeStore) Load(_ context.Context, _ string) (state.Snapshot, error) {
@@ -143,8 +155,8 @@ func (f *fakeStore) Load(_ context.Context, _ string) (state.Snapshot, error) {
 }
 
 func (f *fakeStore) Save(_ context.Context, snap state.Snapshot) error {
-	if f.saveErr != nil {
-		return f.saveErr
+	if f.failSave != nil && f.failSave(snap) {
+		return errBoom
 	}
 	f.saves = append(f.saves, snap)
 	return nil

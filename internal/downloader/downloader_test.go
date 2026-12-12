@@ -263,6 +263,48 @@ func TestDownloader_Download_RejectsNonPositiveCampaignID(t *testing.T) {
 	}
 }
 
+func TestDownloader_Clear(t *testing.T) {
+	tests := []struct {
+		name  string
+		files []string
+	}{
+		{name: "받아 둔 펌웨어와 임시 파일", files: []string{"1.bin", "2.bin", "3.bin.tmp"}},
+		{name: "디렉터리 없음", files: nil},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			d := downloader.New(t.TempDir(), nil)
+			downloadsDir := filepath.Dir(d.Path(1))
+			if tt.files != nil {
+				require.NoError(t, os.MkdirAll(downloadsDir, 0o750))
+			}
+			for _, name := range tt.files {
+				require.NoError(t, os.WriteFile(filepath.Join(downloadsDir, name), []byte("firmware"), 0o600))
+			}
+
+			err := d.Clear(context.Background())
+
+			require.NoError(t, err)
+			assert.NoDirExists(t, downloadsDir)
+		})
+	}
+}
+
+func TestDownloader_Clear_CanceledContext(t *testing.T) {
+	d := downloader.New(t.TempDir(), nil)
+	path := d.Path(1)
+	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o750))
+	require.NoError(t, os.WriteFile(path, []byte("firmware"), 0o600))
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	err := d.Clear(ctx)
+
+	require.ErrorIs(t, err, context.Canceled)
+	assert.FileExists(t, path)
+}
+
 func assertNoFilesLeft(t *testing.T, dataDir string, campaignID int64) {
 	t.Helper()
 
