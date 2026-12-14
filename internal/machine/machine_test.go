@@ -2,6 +2,7 @@ package machine_test
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -710,6 +711,11 @@ func TestMachine_Run_LogsRegistrationTransitionsAndResult(t *testing.T) {
 		got = append(got, entry{msg: e.Message, fields: e.ContextMap()})
 	}
 	require.Len(t, got, 6)
+	var steps []any
+	for _, e := range got {
+		steps = append(steps, e.fields["step"])
+	}
+	assert.Equal(t, []any{"register", "download", "install", "install", "install", "report"}, steps)
 	assert.Equal(t, "vehicle registered", got[0].msg)
 	assert.Equal(t, "state changed", got[1].msg)
 	assert.Equal(t, "IDLE", got[1].fields["from"])
@@ -731,6 +737,109 @@ func TestMachine_Run_LogsRegistrationTransitionsAndResult(t *testing.T) {
 	require.Len(t, ota.requestIDs, 4)
 	assert.Equal(t, ota.requestIDs[0], got[0].fields["requestId"])
 	assert.Equal(t, ota.requestIDs[3], got[5].fields["requestId"])
+}
+
+// 업데이트 결과 로그에는 결과가 정해진 단계를 남긴다 (flow.md §3: 해시·서명·버전
+// 확인은 검증, 설치 성공·실패는 설치).
+func TestMachine_Run_LogsStepOfUpdateResult(t *testing.T) {
+	tests := []struct {
+		name        string
+		target      string
+		downloadErr error
+		verifyErr   error
+		installErr  error
+		wantStep    string
+	}{
+		{name: "다운로드 실패", target: "1.1.0", downloadErr: errors.New("connection refused"), wantStep: "download"},
+		{name: "해시 불일치", target: "1.1.0", downloadErr: &downloader.Error{Reason: downloader.FailureHashMismatch, Err: errors.New("sha256 mismatch")}, wantStep: "verify"},
+		{name: "서명 불일치", target: "1.1.0", verifyErr: errors.New("bad signature"), wantStep: "verify"},
+		{name: "다운그레이드 거부", target: "0.9.0", wantStep: "verify"},
+		{name: "설치 실패", target: "1.1.0", installErr: errors.New("disk full"), wantStep: "install"},
+		{name: "성공", target: "1.1.0", wantStep: "install"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			ota := &fakeOTA{
+				registerResponses: []otaclient.RegisterResponse{{VehicleToken: "tok-1"}},
+				checkInResponses:  []otaclient.CheckInResponse{{UpdateTarget: true, CampaignID: 1}, {}},
+				manifestResponses: []otaclient.Manifest{{CampaignID: 1, TargetVersion: tt.target, DownloadURL: "https://cdn.example/cmp-1"}},
+			}
+			ota.onCheckIn = func(n int) {
+				if n == 1 {
+					cancel()
+				}
+			}
+			dl := &fakeDownloader{results: []downloader.Result{{Path: "/data/downloads/1.bin"}}, errs: []error{tt.downloadErr}}
+			inst := &fakeInstaller{errs: []error{tt.installErr}}
+			store := &fakeStore{load: state.Snapshot{VehicleID: "v1", Status: state.StatusIdle, CurrentVersion: "1.0.0"}}
+			core, logs := observer.New(zap.InfoLevel)
+			m := machine.New(ota, dl, inst, store, &fakeSignatureVerifier{err: tt.verifyErr}, zap.New(core), testIdentity, "enroll-key", fastCheckIn)
+
+			require.ErrorIs(t, runMachine(t, m, ctx, "1.0.0"), context.Canceled)
+
+			finished := logs.FilterMessage("update finished").All()
+			require.Len(t, finished, 1)
+			assert.Equal(t, tt.wantStep, finished[0].ContextMap()["step"])
+
+			toIdle := logs.FilterMessage("state changed").FilterField(zap.String("to", string(state.StatusIdle))).All()
+			require.Len(t, toIdle, 1)
+			assert.Equal(t, tt.wantStep, toIdle[0].ContextMap()["step"])
+		})
+	}
+}
+
+// 다음 주기에 재시도하는 실패 로그에도 실패한 단계를 남긴다.
+func TestMachine_Run_LogsStepOfRetriedFailure(t *testing.T) {
+	serverErr := &otaclient.APIError{StatusCode: 500}
+	tests := []struct {
+		name        string
+		ota         *fakeOTA
+		wantMessage string
+		wantStep    string
+	}{
+		{
+			name:        "체크인 실패",
+			ota:         &fakeOTA{checkInErrs: []error{serverErr}},
+			wantMessage: "check-in failed, retrying next cycle",
+			wantStep:    "check_in",
+		},
+		{
+			name: "매니페스트 실패",
+			ota: &fakeOTA{
+				checkInResponses: []otaclient.CheckInResponse{{UpdateTarget: true, CampaignID: 1}},
+				manifestErrs:     []error{serverErr},
+			},
+			wantMessage: "fetch manifest failed, retrying next cycle",
+			wantStep:    "manifest",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			tt.ota.registerResponses = []otaclient.RegisterResponse{{VehicleToken: "tok-1"}}
+			tt.ota.onCheckIn = func(n int) {
+				if n == 1 {
+					cancel()
+				}
+			}
+			store := &fakeStore{load: state.Snapshot{VehicleID: "v1", Status: state.StatusIdle, CurrentVersion: "1.0.0"}}
+			core, logs := observer.New(zap.WarnLevel)
+			m := machine.New(tt.ota, &fakeDownloader{}, &fakeInstaller{}, store, &fakeSignatureVerifier{}, zap.New(core), testIdentity, "enroll-key", fastCheckIn)
+
+			require.ErrorIs(t, runMachine(t, m, ctx, "1.0.0"), context.Canceled)
+
+			failures := logs.FilterMessage(tt.wantMessage).All()
+			require.NotEmpty(t, failures)
+			assert.Equal(t, tt.wantStep, failures[0].ContextMap()["step"])
+		})
+	}
 }
 
 // 요청마다 새 요청 ID를 보내 서버 로그에서 요청 하나를 구분할 수 있게 한다.

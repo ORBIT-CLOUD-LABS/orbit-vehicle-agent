@@ -187,7 +187,7 @@ func (m *Machine) resume(ctx context.Context) {
 func (m *Machine) tick(ctx context.Context) time.Duration {
 	resp, requestID, err := m.checkIn(ctx)
 	if err != nil {
-		m.logger.Warn("check-in failed, retrying next cycle", zap.Error(err))
+		m.logger.Warn("check-in failed, retrying next cycle", stepCheckIn.field(), zap.Error(err))
 		return m.checkInInterval
 	}
 
@@ -196,6 +196,7 @@ func (m *Machine) tick(ctx context.Context) time.Duration {
 		cleared.LastUpdate = nil
 		if m.save(ctx, cleared) {
 			m.logger.Info("update result reported",
+				stepReport.field(),
 				zap.Int64("campaignId", reported.CampaignID),
 				zap.String("requestId", requestID),
 			)
@@ -222,6 +223,7 @@ func (m *Machine) performUpdate(ctx context.Context, campaignID int64) {
 		(rejection.MissingKeyID == "" || !m.verifier.HasKey(rejection.MissingKeyID)) {
 		if _, logged := m.loggedSignatureSkips[campaignID]; !logged {
 			m.logger.Info("skipping campaign after firmware signature rejection",
+				stepVerify.field(),
 				zap.Int64("campaignId", campaignID),
 				zap.String("failureReason", string(state.FailureSignatureInvalid)),
 				zap.String("missingKeyId", rejection.MissingKeyID),
@@ -236,7 +238,7 @@ func (m *Machine) performUpdate(ctx context.Context, campaignID int64) {
 		m.backToIdle(ctx)
 		return
 	case manifestError:
-		m.logger.Warn("fetch manifest failed, retrying next cycle", zap.Error(err))
+		m.logger.Warn("fetch manifest failed, retrying next cycle", stepManifest.field(), zap.Error(err))
 		return
 	}
 
@@ -254,7 +256,7 @@ func (m *Machine) performUpdate(ctx context.Context, campaignID int64) {
 			return
 		}
 		if errors.Is(dlErr, errAbortManifestError) {
-			m.logger.Warn("refresh manifest failed, retrying next cycle", zap.Error(dlErr))
+			m.logger.Warn("refresh manifest failed, retrying next cycle", stepManifest.field(), zap.Error(dlErr))
 			return
 		}
 		m.recordFailure(ctx, manifest.CampaignID, result.edgeID, downloadFailureReason(dlErr), dlErr.Error())
@@ -410,8 +412,21 @@ func (m *Machine) clearDownloads(ctx context.Context) {
 // 파일만으로는 언제 무엇이 바뀌었는지 알 수 없어서, 부하 시험에서 차량
 // 흐름(다운로드 시작, 설치, 결과)을 로그로 따라갈 수 있게 한다.
 func (m *Machine) logTransition(prev, next state.Snapshot) {
+	finished := next.LastUpdate != nil && next.LastUpdate != prev.LastUpdate
 	if prev.Status != next.Status {
+		// 들어가는 상태의 단계를 남긴다. 결과를 저장하며 IDLE로 돌아가면 결과가
+		// 정해진 단계를, 결과 없이 돌아가면(대상 아님, 같은 버전) 남기지 않는다.
+		var s step
+		switch {
+		case next.Status == state.StatusDownloading:
+			s = stepDownload
+		case next.Status == state.StatusInstalling:
+			s = stepInstall
+		case finished:
+			s = stepOfResult(next.LastUpdate)
+		}
 		fields := []zap.Field{
+			s.field(),
 			zap.String("from", string(prev.Status)),
 			zap.String("to", string(next.Status)),
 			zap.String("currentVersion", next.CurrentVersion),
@@ -427,9 +442,10 @@ func (m *Machine) logTransition(prev, next state.Snapshot) {
 		}
 		m.logger.Info("state changed", fields...)
 	}
-	if next.LastUpdate != nil && next.LastUpdate != prev.LastUpdate {
+	if finished {
 		u := next.LastUpdate
 		fields := []zap.Field{
+			stepOfResult(u).field(),
 			zap.Int64("campaignId", u.CampaignID),
 			zap.String("result", string(u.Result)),
 			zap.String("currentVersion", next.CurrentVersion),
@@ -468,6 +484,7 @@ func (m *Machine) register(ctx context.Context) error {
 	}
 	m.vehicleToken = resp.VehicleToken
 	m.logger.Info("vehicle registered",
+		stepRegister.field(),
 		zap.String("currentVersion", m.snap.CurrentVersion),
 		zap.String("requestId", requestID),
 	)

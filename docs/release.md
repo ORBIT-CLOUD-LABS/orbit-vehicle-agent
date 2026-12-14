@@ -28,13 +28,23 @@ git push origin v1.0.0
 에이전트는 JSON 로그(zap)를 표준 출력에 쓴다. 부하 시험에서 흐름을 따라가는 Info 로그는 아래와 같다.
 필드 이름은 orbit-server 로그(`LogKeys`)와 같은 camelCase 이고, 시작 실패 로그(`agent stopped`)를 뺀 모든 줄에 `vehicleId` 가 붙는다.
 
-| 메시지 | 언제 | 주요 필드 |
-| --- | --- | --- |
-| `agent starting` | 시작 | `initialVersion` |
-| `vehicle registered` | 등록·재등록 성공 | `currentVersion`, `requestId` |
-| `state changed` | 상태 전이 (`IDLE`·`DOWNLOADING`·`INSTALLING`) | `from`, `to`, `campaignId`, `targetVersion`, `edgeId` |
-| `update finished` | 업데이트 결과 저장 | `campaignId`, `result`, `failureReason`, `edgeId` |
-| `update result reported` | 체크인으로 결과 보고 뒤 지움 | `campaignId`, `requestId` |
+| 메시지 | 언제 | `step` | 주요 필드 |
+| --- | --- | --- | --- |
+| `agent starting` | 시작 | | `initialVersion` |
+| `vehicle registered` | 등록·재등록 성공 | `register` | `currentVersion`, `requestId` |
+| `state changed` | 상태 전이 (`IDLE`·`DOWNLOADING`·`INSTALLING`) | 들어가는 단계 | `from`, `to`, `campaignId`, `targetVersion`, `edgeId` |
+| `update finished` | 업데이트 결과 저장 | 결과가 정해진 단계 | `campaignId`, `result`, `failureReason`, `edgeId` |
+| `update result reported` | 체크인으로 결과 보고 뒤 지움 | `report` | `campaignId`, `requestId` |
+
+`step` 은 로그가 나온 흐름 단계다 (orbit `docs/flow.md` §3). 값은 `register`·`check_in`·`manifest`·`download`·`verify`·`install`·`report` 이고,
+다음 주기에 재시도하는 Warn 로그(`check-in failed`, `fetch manifest failed` 등)에도 붙는다. 시작·종료·상태 저장 실패처럼 단계에 속하지 않는 로그에는 없다.
+
+- `state changed`: `DOWNLOADING` 은 `download`, `INSTALLING` 은 `install`. 결과를 저장하며 `IDLE` 로 돌아가면 결과가 정해진 단계, 결과 없이 돌아가면(대상 아님, 같은 버전) 없다.
+- `update finished`: `DOWNLOAD_FAILED` 는 `download`, `HASH_MISMATCH`·`SIGNATURE_INVALID`·`DOWNGRADE_REJECTED` 는 `verify`, 성공과 `INSTALL_FAILED` 는 `install`.
+
+```bash
+docker logs <컨테이너> | jq -c 'select(.step == "download")'
+```
 
 OTA 서버 요청마다 새 요청 ID를 `X-Request-Id` 헤더로 보낸다. 서버는 이 값을 자기 로그의 `requestId` 로 남기므로,
 차량 로그의 `requestId` 로 서버 로그에서 같은 요청을 찾을 수 있다. 실패한 요청은 에러 메시지에 `ota request <요청 ID>` 로 붙는다.
