@@ -39,10 +39,8 @@ func main() {
 	}
 }
 
-// newLoggerConfig는 운영 로거 설정이다. zap의 운영 기본값(JSON, Info)에서
-// 시간(ts)만 epoch 초 대신 ISO8601 문자열로 바꿔 컨테이너 로그에서 바로 읽을 수
-// 있게 한다. 시간대는 프로세스의 로컬 시간대(TZ 환경 변수)를 따르고 오프셋이
-// 함께 찍힌다.
+// newLoggerConfig는 운영 로거 설정이다. 컨테이너 로그에서 바로 읽을 수 있게
+// 시간(ts)을 epoch 초 대신 ISO8601로 남긴다. 시간대는 TZ 환경 변수를 따른다.
 func newLoggerConfig() zap.Config {
 	cfg := zap.NewProductionConfig()
 	cfg.EncoderConfig.EncodeTime = zapcore.ISO8601TimeEncoder

@@ -226,7 +226,6 @@ func TestNewLoggerConfig_EncodesTimeAsISO8601(t *testing.T) {
 	encoder := zapcore.NewJSONEncoder(newLoggerConfig().EncoderConfig)
 
 	buf, err := encoder.EncodeEntry(zapcore.Entry{
-		Level:   zapcore.InfoLevel,
 		Time:    time.Date(2026, 12, 14, 15, 36, 28, 380_000_000, kst),
 		Message: "vehicle registered",
 	}, nil)
