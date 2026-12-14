@@ -95,7 +95,7 @@ func assemble(cfg config.Config, logger *zap.Logger, verifier machine.SignatureV
 	store := state.NewStore(cfg.DataDir, cfg.VehicleID)
 	ota := otaclient.New(cfg.OTAServerURL, newOTAHTTPClient())
 	dl := downloader.New(cfg.DataDir, newCDNHTTPClient())
-	inst := installer.New(cfg.DataDir)
+	inst := installer.New(cfg.DataDir, installer.WithDelay(cfg.InstallDelay))
 
 	identity := machine.VehicleIdentity{
 		VehicleID: cfg.VehicleID,
