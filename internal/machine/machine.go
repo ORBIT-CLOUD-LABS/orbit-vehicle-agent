@@ -294,8 +294,14 @@ func (m *Machine) performUpdate(ctx context.Context, campaignID int64) {
 	m.finishInstall(ctx, pending, result.Path)
 }
 
+// finishInstall은 설치하고 결과를 저장한다. 종료 신호로 ctx가 취소돼 설치기가
+// 컨텍스트 에러로 멈추면 실패로 기록하지 않고 INSTALLING을 남겨, 다시 켤 때
+// resumeInstall이 재검증한 뒤 이어서 설치하게 한다.
 func (m *Machine) finishInstall(ctx context.Context, pending *state.PendingUpdate, sourcePath string) {
 	_, err := m.installer.Install(ctx, sourcePath)
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return
+	}
 	if err != nil {
 		reason, detail := classifyInstallFailure(err)
 		m.recordFailure(ctx, pending.CampaignID, pending.EdgeID, reason, detail)

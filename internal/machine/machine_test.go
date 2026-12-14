@@ -3,6 +3,7 @@ package machine_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -366,6 +367,38 @@ func TestMachine_Run_InstallFailure_RecordsInstallFailed(t *testing.T) {
 	assert.Equal(t, "1.0.0", final.CurrentVersion)
 	require.NotNil(t, final.LastUpdate)
 	assert.Equal(t, state.FailureInstallFailed, final.LastUpdate.FailureReason)
+}
+
+// #79: 설치 중 종료 신호로 ctx가 취소되면 설치 실패로 기록하지 않고 INSTALLING을
+// 남긴다. 다시 켜면 INSTALLING에서 재검증한 뒤 설치를 이어 간다.
+func TestMachine_Run_InstallCanceled_LeavesInstalling(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	ota := &fakeOTA{
+		registerResponses: []otaclient.RegisterResponse{{VehicleToken: "tok-1"}},
+		checkInResponses:  []otaclient.CheckInResponse{{UpdateTarget: true, CampaignID: 1, NextCheckInSeconds: 0}},
+		manifestResponses: []otaclient.Manifest{{CampaignID: 1, TargetVersion: "1.1.0", FileSize: 10, SHA256: "abc", DownloadURL: "https://cdn.example/cmp-1"}},
+	}
+
+	dl := &fakeDownloader{results: []downloader.Result{{Path: "/data/downloads/1.bin", Size: 10}}}
+	inst := &fakeInstaller{
+		errs:      []error{fmt.Errorf("wait for install delay: %w", context.Canceled)},
+		onInstall: func(int) { cancel() },
+	}
+	store := &fakeStore{load: state.Snapshot{VehicleID: "v1", Status: state.StatusIdle, CurrentVersion: "1.0.0"}}
+	m := machine.New(ota, dl, inst, store, &fakeSignatureVerifier{}, zap.NewNop(), testIdentity, "enroll-key", fastCheckIn)
+
+	err := runMachine(t, m, ctx, "1.0.0")
+	require.ErrorIs(t, err, context.Canceled)
+
+	require.Len(t, inst.calls, 1)
+	final, ok := store.lastSave()
+	require.True(t, ok)
+	assert.Equal(t, state.StatusInstalling, final.Status)
+	assert.Equal(t, "1.0.0", final.CurrentVersion)
+	assert.NotNil(t, final.PendingUpdate)
+	assert.Nil(t, final.LastUpdate, "취소된 설치를 실패 결과로 남기면 안 된다")
 }
 
 // MANIFEST-REQ-001: 매니페스트 404/409/410과 일시 중지(409 CAMPAIGN_PAUSED)는

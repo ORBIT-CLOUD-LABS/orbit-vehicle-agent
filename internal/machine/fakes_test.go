@@ -142,11 +142,17 @@ type fakeInstaller struct {
 	results []installer.Result
 	errs    []error
 	calls   []string // 호출된 sourcePath 목록
+	// onInstall은 결과를 돌려주기 전에 호출 순번(0부터)으로 불린다. 설치 중
+	// 종료 신호를 흉내 내려고 ctx를 취소할 때 쓴다.
+	onInstall func(call int)
 }
 
 func (f *fakeInstaller) Install(_ context.Context, sourcePath string) (installer.Result, error) {
 	i := len(f.calls)
 	f.calls = append(f.calls, sourcePath)
+	if f.onInstall != nil {
+		f.onInstall(i)
+	}
 	return pick(f.results, i), pick(f.errs, i)
 }
 
