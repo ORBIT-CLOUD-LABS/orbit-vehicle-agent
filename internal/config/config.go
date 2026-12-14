@@ -42,11 +42,14 @@ type Config struct {
 	CheckInInterval time.Duration
 	DataDir         string
 	InitialVersion  string
-	Location        *location.Coordinates
-	LocationMode    LocationMode
-	WanderRadiusKM  float64
-	RouteSpeedKMH   float64
-	RoamSpeedKMH    float64
+	// InstallDelay는 펌웨어 설치에 걸리게 할 시간이다. 실제 기기가 펌웨어를
+	// 쓰는 시간을 흉내 내며, 0이면 바로 설치한다.
+	InstallDelay   time.Duration
+	Location       *location.Coordinates
+	LocationMode   LocationMode
+	WanderRadiusKM float64
+	RouteSpeedKMH  float64
+	RoamSpeedKMH   float64
 }
 
 // Load는 getenv로 환경 변수를 읽어 검증한 Config를 반환합니다.
@@ -112,6 +115,14 @@ func Load(getenv func(string) string) (Config, error) {
 		return Config{}, err
 	}
 
+	var installDelay time.Duration
+	if installDelayRaw := getenv("INSTALL_DELAY_SECONDS"); installDelayRaw != "" {
+		installDelay, err = parseNonNegativeSeconds(installDelayRaw)
+		if err != nil {
+			return Config{}, fmt.Errorf("INSTALL_DELAY_SECONDS %q: %w", installDelayRaw, err)
+		}
+	}
+
 	coordinates, err := loadLocation(getenv)
 	if err != nil {
 		return Config{}, err
@@ -128,6 +139,7 @@ func Load(getenv func(string) string) (Config, error) {
 		CheckInInterval: checkInInterval,
 		DataDir:         dataDir,
 		InitialVersion:  initialVersion,
+		InstallDelay:    installDelay,
 		Location:        coordinates,
 	}
 	if err := cfg.loadLocationMode(getenv); err != nil {
@@ -238,12 +250,23 @@ func validateHTTPURL(raw string) error {
 }
 
 func parsePositiveSeconds(raw string) (time.Duration, error) {
+	d, err := parseNonNegativeSeconds(raw)
+	if err != nil {
+		return 0, err
+	}
+	if d == 0 {
+		return 0, fmt.Errorf("양의 정수여야 합니다., 0")
+	}
+	return d, nil
+}
+
+func parseNonNegativeSeconds(raw string) (time.Duration, error) {
 	seconds, err := strconv.Atoi(raw)
 	if err != nil {
 		return 0, fmt.Errorf("정수 초를 파싱할 수 없습니다: %w", err)
 	}
-	if seconds <= 0 {
-		return 0, fmt.Errorf("양의 정수여야 합니다., %d", seconds)
+	if seconds < 0 {
+		return 0, fmt.Errorf("음수일 수 없습니다., %d", seconds)
 	}
 	return time.Duration(seconds) * time.Second, nil
 }
