@@ -2,9 +2,11 @@ package installer_test
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -67,6 +69,84 @@ func TestInstaller_Install_IdempotentAcrossRestarts(t *testing.T) {
 	entries, err := os.ReadDir(filepath.Join(dataDir, "firmware"))
 	require.NoError(t, err)
 	assert.Len(t, entries, 1, "재실행 후에도 설치 위치에는 current.bin 하나만 남아야 한다")
+}
+
+type installOutcome struct {
+	result installer.Result
+	err    error
+}
+
+// startInstall은 Install을 goroutine에서 실행하고, 임시 파일이 생겨 교체 전
+// 대기에 들어갈 때까지 기다린다. 반환한 채널로 Install의 결과를 받는다.
+func startInstall(ctx context.Context, t *testing.T, i *installer.Installer, sourcePath, dataDir string) <-chan installOutcome {
+	t.Helper()
+	done := make(chan installOutcome, 1)
+	go func() {
+		result, err := i.Install(ctx, sourcePath)
+		done <- installOutcome{result: result, err: err}
+	}()
+	tmpPath := filepath.Join(dataDir, "firmware", "current.bin.tmp")
+	require.Eventually(t, func() bool {
+		_, err := os.Stat(tmpPath)
+		return err == nil
+	}, 5*time.Second, 5*time.Millisecond, "설치가 임시 파일을 만들어야 한다")
+	return done
+}
+
+// #79 — 설치 시간 동안 current.bin은 이전 버전 그대로 남고, 끝나면 교체된다
+func TestInstaller_Install_DelayKeepsPreviousInstallUntilDone(t *testing.T) {
+	workDir := t.TempDir()
+	dataDir := t.TempDir()
+	oldContent := []byte("firmware-v1")
+	newContent := []byte("firmware-v2")
+	_, err := installer.New(dataDir).Install(context.Background(), writeSource(t, workDir, "v1.bin", oldContent))
+	require.NoError(t, err)
+
+	const delay = 500 * time.Millisecond
+	i := installer.New(dataDir, installer.WithDelay(delay))
+	start := time.Now()
+	done := startInstall(context.Background(), t, i, writeSource(t, workDir, "v2.bin", newContent), dataDir)
+
+	currentPath := filepath.Join(dataDir, "firmware", "current.bin")
+	during, err := os.ReadFile(currentPath)
+	require.NoError(t, err)
+	assert.Equal(t, oldContent, during, "기다리는 동안 current.bin을 바꾸면 안 된다")
+
+	outcome := <-done
+	require.NoError(t, outcome.err)
+	assert.GreaterOrEqual(t, time.Since(start), delay)
+
+	installed, err := os.ReadFile(currentPath)
+	require.NoError(t, err)
+	assert.Equal(t, newContent, installed)
+}
+
+// #79 — 기다리는 중 취소하면 설치 실패가 아니라 취소 에러로 멈추고, 임시 파일을 남기지 않는다
+func TestInstaller_Install_CancelDuringDelay(t *testing.T) {
+	workDir := t.TempDir()
+	dataDir := t.TempDir()
+	oldContent := []byte("firmware-v1")
+	_, err := installer.New(dataDir).Install(context.Background(), writeSource(t, workDir, "v1.bin", oldContent))
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	i := installer.New(dataDir, installer.WithDelay(time.Hour))
+	done := startInstall(ctx, t, i, writeSource(t, workDir, "v2.bin", []byte("firmware-v2")), dataDir)
+
+	cancel()
+	outcome := <-done
+
+	require.ErrorIs(t, outcome.err, context.Canceled)
+	var installErr *installer.Error
+	assert.False(t, errors.As(outcome.err, &installErr), "취소는 설치 실패(*installer.Error)가 아니다")
+
+	_, err = os.Stat(filepath.Join(dataDir, "firmware", "current.bin.tmp"))
+	assert.True(t, os.IsNotExist(err), "취소하면 임시 파일을 지워야 한다")
+
+	installed, err := os.ReadFile(filepath.Join(dataDir, "firmware", "current.bin"))
+	require.NoError(t, err)
+	assert.Equal(t, oldContent, installed, "취소한 설치가 current.bin을 바꾸면 안 된다")
 }
 
 // 설치 §⑦ (docs/flow.md, 전용 REQ-ID 없음)
