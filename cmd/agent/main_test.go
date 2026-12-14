@@ -219,6 +219,24 @@ func (verify testSignatureVerifier) Verify(keyID, signature string, metadata fir
 	return verify(keyID, signature, metadata)
 }
 
+// 컨테이너 로그에서 바로 읽을 수 있게 시간(ts)을 epoch 초가 아닌 시간대
+// 오프셋이 붙은 ISO8601 문자열로 남긴다.
+func TestNewLoggerConfig_EncodesTimeAsISO8601(t *testing.T) {
+	kst := time.FixedZone("KST", 9*60*60)
+	encoder := zapcore.NewJSONEncoder(newLoggerConfig().EncoderConfig)
+
+	buf, err := encoder.EncodeEntry(zapcore.Entry{
+		Level:   zapcore.InfoLevel,
+		Time:    time.Date(2026, 12, 14, 15, 36, 28, 380_000_000, kst),
+		Message: "vehicle registered",
+	}, nil)
+	require.NoError(t, err)
+
+	var line map[string]any
+	require.NoError(t, json.Unmarshal(buf.Bytes(), &line))
+	assert.Equal(t, "2026-12-14T15:36:28.380+0900", line["ts"])
+}
+
 // 서버나 CDN이 응답하지 않아도 체크인 루프가 멈추지 않도록 HTTP 요청에
 // 시간 제한을 둔다.
 func TestHTTPClients_HaveTimeouts(t *testing.T) {
