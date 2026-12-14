@@ -3,7 +3,6 @@ package machine_test
 import (
 	"context"
 	"errors"
-	"fmt"
 	"testing"
 	"time"
 
@@ -383,8 +382,8 @@ func TestMachine_Run_InstallCanceled_LeavesInstalling(t *testing.T) {
 
 	dl := &fakeDownloader{results: []downloader.Result{{Path: "/data/downloads/1.bin", Size: 10}}}
 	inst := &fakeInstaller{
-		errs:      []error{fmt.Errorf("wait for install delay: %w", context.Canceled)},
-		onInstall: func(int) { cancel() },
+		errs:      []error{context.Canceled},
+		onInstall: cancel,
 	}
 	store := &fakeStore{load: state.Snapshot{VehicleID: "v1", Status: state.StatusIdle, CurrentVersion: "1.0.0"}}
 	m := machine.New(ota, dl, inst, store, &fakeSignatureVerifier{}, zap.NewNop(), testIdentity, "enroll-key", fastCheckIn)

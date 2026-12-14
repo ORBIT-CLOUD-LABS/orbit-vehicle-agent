@@ -115,9 +115,12 @@ func Load(getenv func(string) string) (Config, error) {
 		return Config{}, err
 	}
 
-	installDelay, err := loadNonNegativeSeconds(getenv, "INSTALL_DELAY_SECONDS")
-	if err != nil {
-		return Config{}, err
+	var installDelay time.Duration
+	if installDelayRaw := getenv("INSTALL_DELAY_SECONDS"); installDelayRaw != "" {
+		installDelay, err = parseNonNegativeSeconds(installDelayRaw)
+		if err != nil {
+			return Config{}, fmt.Errorf("INSTALL_DELAY_SECONDS %q: %w", installDelayRaw, err)
+		}
 	}
 
 	coordinates, err := loadLocation(getenv)
@@ -192,22 +195,6 @@ func loadPositiveFloat(getenv func(string) string, key string, fallback float64)
 	return value, nil
 }
 
-// loadNonNegativeSeconds는 key의 값을 0 이상의 정수 초로 읽는다. 값이 없으면 0이다.
-func loadNonNegativeSeconds(getenv func(string) string, key string) (time.Duration, error) {
-	raw := getenv(key)
-	if raw == "" {
-		return 0, nil
-	}
-	seconds, err := strconv.Atoi(raw)
-	if err != nil {
-		return 0, fmt.Errorf("parse %s: %w", key, err)
-	}
-	if seconds < 0 {
-		return 0, fmt.Errorf("%s must not be negative, got %d", key, seconds)
-	}
-	return time.Duration(seconds) * time.Second, nil
-}
-
 func loadLocation(getenv func(string) string) (*location.Coordinates, error) {
 	latitude := getenv("LATITUDE")
 	longitude := getenv("LONGITUDE")
@@ -263,12 +250,23 @@ func validateHTTPURL(raw string) error {
 }
 
 func parsePositiveSeconds(raw string) (time.Duration, error) {
+	d, err := parseNonNegativeSeconds(raw)
+	if err != nil {
+		return 0, err
+	}
+	if d == 0 {
+		return 0, fmt.Errorf("양의 정수여야 합니다., 0")
+	}
+	return d, nil
+}
+
+func parseNonNegativeSeconds(raw string) (time.Duration, error) {
 	seconds, err := strconv.Atoi(raw)
 	if err != nil {
 		return 0, fmt.Errorf("정수 초를 파싱할 수 없습니다: %w", err)
 	}
-	if seconds <= 0 {
-		return 0, fmt.Errorf("양의 정수여야 합니다., %d", seconds)
+	if seconds < 0 {
+		return 0, fmt.Errorf("음수일 수 없습니다., %d", seconds)
 	}
 	return time.Duration(seconds) * time.Second, nil
 }

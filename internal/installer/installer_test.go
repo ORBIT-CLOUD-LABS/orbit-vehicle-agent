@@ -71,23 +71,33 @@ func TestInstaller_Install_IdempotentAcrossRestarts(t *testing.T) {
 	assert.Len(t, entries, 1, "재실행 후에도 설치 위치에는 current.bin 하나만 남아야 한다")
 }
 
-type installOutcome struct {
-	result installer.Result
-	err    error
+var (
+	previousFirmware = []byte("firmware-v1")
+	nextFirmware     = []byte("firmware-v2")
+)
+
+// installPrevious는 이전 펌웨어를 지연 없이 설치해 두고, 다음 펌웨어 원본 경로와
+// dataDir, current.bin 경로를 반환한다.
+func installPrevious(t *testing.T) (sourcePath, dataDir, currentPath string) {
+	t.Helper()
+	workDir := t.TempDir()
+	dataDir = t.TempDir()
+	result, err := installer.New(dataDir).Install(context.Background(), writeSource(t, workDir, "v1.bin", previousFirmware))
+	require.NoError(t, err)
+	return writeSource(t, workDir, "v2.bin", nextFirmware), dataDir, result.Path
 }
 
 // startInstall은 Install을 goroutine에서 실행하고, 임시 파일이 생겨 교체 전
-// 대기에 들어갈 때까지 기다린다. 반환한 채널로 Install의 결과를 받는다.
-func startInstall(ctx context.Context, t *testing.T, i *installer.Installer, sourcePath, dataDir string) <-chan installOutcome {
+// 대기에 들어갈 때까지 기다린다. 반환한 채널로 Install의 에러를 받는다.
+func startInstall(ctx context.Context, t *testing.T, i *installer.Installer, sourcePath, currentPath string) <-chan error {
 	t.Helper()
-	done := make(chan installOutcome, 1)
+	done := make(chan error, 1)
 	go func() {
-		result, err := i.Install(ctx, sourcePath)
-		done <- installOutcome{result: result, err: err}
+		_, err := i.Install(ctx, sourcePath)
+		done <- err
 	}()
-	tmpPath := filepath.Join(dataDir, "firmware", "current.bin.tmp")
 	require.Eventually(t, func() bool {
-		_, err := os.Stat(tmpPath)
+		_, err := os.Stat(currentPath + ".tmp")
 		return err == nil
 	}, 5*time.Second, 5*time.Millisecond, "설치가 임시 파일을 만들어야 한다")
 	return done
@@ -95,58 +105,45 @@ func startInstall(ctx context.Context, t *testing.T, i *installer.Installer, sou
 
 // #79 — 설치 시간 동안 current.bin은 이전 버전 그대로 남고, 끝나면 교체된다
 func TestInstaller_Install_DelayKeepsPreviousInstallUntilDone(t *testing.T) {
-	workDir := t.TempDir()
-	dataDir := t.TempDir()
-	oldContent := []byte("firmware-v1")
-	newContent := []byte("firmware-v2")
-	_, err := installer.New(dataDir).Install(context.Background(), writeSource(t, workDir, "v1.bin", oldContent))
-	require.NoError(t, err)
+	sourcePath, dataDir, currentPath := installPrevious(t)
 
-	const delay = 500 * time.Millisecond
-	i := installer.New(dataDir, installer.WithDelay(delay))
+	const delay = 100 * time.Millisecond
 	start := time.Now()
-	done := startInstall(context.Background(), t, i, writeSource(t, workDir, "v2.bin", newContent), dataDir)
+	done := startInstall(context.Background(), t, installer.New(dataDir, installer.WithDelay(delay)), sourcePath, currentPath)
 
-	currentPath := filepath.Join(dataDir, "firmware", "current.bin")
 	during, err := os.ReadFile(currentPath)
 	require.NoError(t, err)
-	assert.Equal(t, oldContent, during, "기다리는 동안 current.bin을 바꾸면 안 된다")
+	assert.Equal(t, previousFirmware, during, "기다리는 동안 current.bin을 바꾸면 안 된다")
 
-	outcome := <-done
-	require.NoError(t, outcome.err)
+	require.NoError(t, <-done)
 	assert.GreaterOrEqual(t, time.Since(start), delay)
 
 	installed, err := os.ReadFile(currentPath)
 	require.NoError(t, err)
-	assert.Equal(t, newContent, installed)
+	assert.Equal(t, nextFirmware, installed)
 }
 
 // #79 — 기다리는 중 취소하면 설치 실패가 아니라 취소 에러로 멈추고, 임시 파일을 남기지 않는다
 func TestInstaller_Install_CancelDuringDelay(t *testing.T) {
-	workDir := t.TempDir()
-	dataDir := t.TempDir()
-	oldContent := []byte("firmware-v1")
-	_, err := installer.New(dataDir).Install(context.Background(), writeSource(t, workDir, "v1.bin", oldContent))
-	require.NoError(t, err)
+	sourcePath, dataDir, currentPath := installPrevious(t)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	i := installer.New(dataDir, installer.WithDelay(time.Hour))
-	done := startInstall(ctx, t, i, writeSource(t, workDir, "v2.bin", []byte("firmware-v2")), dataDir)
+	done := startInstall(ctx, t, installer.New(dataDir, installer.WithDelay(time.Hour)), sourcePath, currentPath)
 
 	cancel()
-	outcome := <-done
+	err := <-done
 
-	require.ErrorIs(t, outcome.err, context.Canceled)
+	require.ErrorIs(t, err, context.Canceled)
 	var installErr *installer.Error
-	assert.False(t, errors.As(outcome.err, &installErr), "취소는 설치 실패(*installer.Error)가 아니다")
+	assert.False(t, errors.As(err, &installErr), "취소는 설치 실패(*installer.Error)가 아니다")
 
-	_, err = os.Stat(filepath.Join(dataDir, "firmware", "current.bin.tmp"))
+	_, err = os.Stat(currentPath + ".tmp")
 	assert.True(t, os.IsNotExist(err), "취소하면 임시 파일을 지워야 한다")
 
-	installed, err := os.ReadFile(filepath.Join(dataDir, "firmware", "current.bin"))
+	installed, err := os.ReadFile(currentPath)
 	require.NoError(t, err)
-	assert.Equal(t, oldContent, installed, "취소한 설치가 current.bin을 바꾸면 안 된다")
+	assert.Equal(t, previousFirmware, installed, "취소한 설치가 current.bin을 바꾸면 안 된다")
 }
 
 // 설치 §⑦ (docs/flow.md, 전용 REQ-ID 없음)

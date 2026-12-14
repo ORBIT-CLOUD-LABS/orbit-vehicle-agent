@@ -65,9 +65,8 @@ func New(dataDir string, opts ...Option) *Installer {
 // Install은 sourcePath의 검증된 펌웨어를 DataDir/firmware/current.bin에
 // 복사한다. 기존 파일은 임시 파일과 os.Rename으로 원자적으로 교체한다.
 //
-// WithDelay를 주면 임시 파일로 복사한 뒤 교체하기 전에 기다린다. 그동안
-// current.bin은 이전 그대로다. 기다리는 중 ctx가 취소되면 임시 파일을 지우고
-// ctx 에러를 감싸 반환한다. 이 에러는 *Error가 아니다(설치 실패가 아니다).
+// WithDelay를 주면 임시 파일로 복사한 뒤 교체하기 전에 기다린다. 기다리는 중
+// ctx가 취소되면 임시 파일을 지우고 ctx 에러를 감싸 반환한다.
 //
 // Install은 멱등이다. 이전 설치 기록을 메모리에 두지 않으므로, 프로세스
 // 재시작 후를 포함해 같은 sourcePath 내용으로 다시 호출하면 current.bin을

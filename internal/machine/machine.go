@@ -296,7 +296,8 @@ func (m *Machine) performUpdate(ctx context.Context, campaignID int64) {
 
 // finishInstall은 설치하고 결과를 저장한다. 종료 신호로 ctx가 취소돼 설치기가
 // 컨텍스트 에러로 멈추면 실패로 기록하지 않고 INSTALLING을 남겨, 다시 켤 때
-// resumeInstall이 재검증한 뒤 이어서 설치하게 한다.
+// resumeInstall이 재검증한 뒤 이어서 설치하게 한다. 취소된 ctx로는 저장소도
+// 저장하지 않지만, 실패 기록을 시도해 저장 실패 경고를 남기지 않도록 여기서 멈춘다.
 func (m *Machine) finishInstall(ctx context.Context, pending *state.PendingUpdate, sourcePath string) {
 	_, err := m.installer.Install(ctx, sourcePath)
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
