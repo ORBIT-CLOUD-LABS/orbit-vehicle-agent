@@ -27,6 +27,7 @@ git push origin v1.0.0
 
 에이전트는 JSON 로그(zap)를 표준 출력에 쓴다. 부하 시험에서 흐름을 따라가는 Info 로그는 아래와 같다.
 필드 이름은 orbit-server 로그(`LogKeys`)와 같은 camelCase 이고, 시작 실패 로그(`agent stopped`)를 뺀 모든 줄에 `vehicleId` 가 붙는다.
+시간(`ts`)은 ISO8601 문자열(`2026-12-14T15:36:28.380+0900`)이고, 이미지 기본 시간대는 `Asia/Seoul` 이다. 컨테이너 환경 변수 `TZ` 로 바꿀 수 있다(예: `TZ=UTC`).
 
 | 메시지 | 언제 | `step` | 주요 필드 |
 | --- | --- | --- | --- |
