@@ -335,18 +335,19 @@ func (m *Machine) fetchManifest(ctx context.Context, campaignID int64) (otaclien
 // logManifest는 서버가 내려 준 매니페스트를 남긴다. 서버의 매니페스트 발급
 // 로그와 같은 요청 ID로 이어 보고, 어느 Edge를 배정받았는지 알 수 있게 한다.
 func (m *Machine) logManifest(manifest otaclient.Manifest, requestID string) {
-	fields := []zap.Field{
+	var edgeID string
+	if manifest.Edge != nil {
+		edgeID = manifest.Edge.EdgeID
+	}
+	m.logger.Info("manifest received",
 		stepManifest.field(),
 		zap.Int64("campaignId", manifest.CampaignID),
 		zap.String("targetVersion", manifest.TargetVersion),
 		zap.Int64("fileSize", manifest.FileSize),
+		optionalString("edgeId", edgeID),
 		zap.Int("fallbackEdgeCount", len(manifest.FallbackURLs)),
 		zap.String("requestId", requestID),
-	}
-	if manifest.Edge != nil {
-		fields = append(fields, zap.String("edgeId", manifest.Edge.EdgeID))
-	}
-	m.logger.Info("manifest received", fields...)
+	)
 }
 
 // recordFailure는 실패한 업데이트 결과를 저장하고 IDLE로 돌아가, 다음
@@ -430,18 +431,22 @@ func (m *Machine) clearDownloads(ctx context.Context) {
 // 파일만으로는 언제 무엇이 바뀌었는지 알 수 없어서, 부하 시험에서 차량
 // 흐름(다운로드 시작, 설치, 결과)을 로그로 따라갈 수 있게 한다.
 func (m *Machine) logTransition(prev, next state.Snapshot) {
+	// 결과가 새로 저장됐으면 그 결과가 정해진 단계다.
+	var resultStep step
 	finished := next.LastUpdate != nil && next.LastUpdate != prev.LastUpdate
+	if finished {
+		resultStep = stepOfResult(next.LastUpdate)
+	}
+
 	if prev.Status != next.Status {
 		// 들어가는 상태의 단계를 남긴다. 결과를 저장하며 IDLE로 돌아가면 결과가
 		// 정해진 단계를, 결과 없이 돌아가면(대상 아님, 같은 버전) 남기지 않는다.
-		var s step
-		switch {
-		case next.Status == state.StatusDownloading:
+		s := resultStep
+		switch next.Status {
+		case state.StatusDownloading:
 			s = stepDownload
-		case next.Status == state.StatusInstalling:
+		case state.StatusInstalling:
 			s = stepInstall
-		case finished:
-			s = stepOfResult(next.LastUpdate)
 		}
 		fields := []zap.Field{
 			s.field(),
@@ -453,49 +458,50 @@ func (m *Machine) logTransition(prev, next state.Snapshot) {
 			fields = append(fields,
 				zap.Int64("campaignId", p.CampaignID),
 				zap.String("targetVersion", p.TargetVersion),
+				optionalString("edgeId", p.EdgeID),
 			)
-			if p.EdgeID != "" {
-				fields = append(fields, zap.String("edgeId", p.EdgeID))
-			}
 		}
 		m.logger.Info("state changed", fields...)
 	}
 	if finished {
 		u := next.LastUpdate
-		fields := []zap.Field{
-			stepOfResult(u).field(),
+		m.logger.Info("update finished",
+			resultStep.field(),
 			zap.Int64("campaignId", u.CampaignID),
 			zap.String("result", string(u.Result)),
 			zap.String("currentVersion", next.CurrentVersion),
-		}
-		if u.FailureReason != "" {
-			fields = append(fields, zap.String("failureReason", string(u.FailureReason)))
-		}
-		if u.EdgeID != "" {
-			fields = append(fields, zap.String("edgeId", u.EdgeID))
-		}
-		m.logger.Info("update finished", fields...)
+			optionalString("failureReason", string(u.FailureReason)),
+			optionalString("edgeId", u.EdgeID),
+		)
 	}
 }
 
-// newRequestContext는 OTA 서버 요청 하나에 쓸 요청 ID를 만들어 ctx에 담는다.
-// 서버는 이 ID를 자기 로그에 이어 쓰므로, 같은 ID를 차량 로그에도 남기면
-// 양쪽 로그를 이어 볼 수 있다. 재시도·재등록도 요청마다 새 ID를 쓴다.
-func newRequestContext(ctx context.Context) (context.Context, string) {
+// callWithRequestID는 OTA 서버 요청 하나에 쓸 새 요청 ID를 ctx에 담아 call을
+// 호출한다. 서버는 이 ID를 자기 로그에 이어 쓰므로, 같은 ID를 차량 로그와 실패
+// 에러에 남기면 양쪽 로그를 이어 볼 수 있다. 재시도·재등록도 요청마다 새 ID를
+// 쓴다. 전송 실패, 서버 오류 응답, 응답 검사 실패 모두 에러에 ID가 붙는다.
+func callWithRequestID(ctx context.Context, call func(context.Context) error) (string, error) {
 	requestID := rand.Text()
-	return otaclient.WithRequestID(ctx, requestID), requestID
+	if err := call(otaclient.WithRequestID(ctx, requestID)); err != nil {
+		return requestID, fmt.Errorf("ota request %s: %w", requestID, err)
+	}
+	return requestID, nil
 }
 
 // register는 차량을 등록하고 받은 토큰을 메모리에 둔다.
 func (m *Machine) register(ctx context.Context) error {
-	ctx, requestID := newRequestContext(ctx)
-	resp, err := m.ota.Register(ctx, m.enrollmentKey, otaclient.RegisterRequest{
-		VehicleID:      m.identity.VehicleID,
-		Model:          m.identity.Model,
-		HWVersion:      m.identity.HWVersion,
-		Region:         m.identity.Region,
-		Factory:        m.identity.Factory,
-		CurrentVersion: m.snap.CurrentVersion,
+	var resp otaclient.RegisterResponse
+	requestID, err := callWithRequestID(ctx, func(ctx context.Context) error {
+		var innerErr error
+		resp, innerErr = m.ota.Register(ctx, m.enrollmentKey, otaclient.RegisterRequest{
+			VehicleID:      m.identity.VehicleID,
+			Model:          m.identity.Model,
+			HWVersion:      m.identity.HWVersion,
+			Region:         m.identity.Region,
+			Factory:        m.identity.Factory,
+			CurrentVersion: m.snap.CurrentVersion,
+		})
+		return innerErr
 	})
 	if err != nil {
 		return err
@@ -511,19 +517,17 @@ func (m *Machine) register(ctx context.Context) error {
 
 // callWithReregister는 call을 호출하고, CodeUnauthorized로 실패하면 다시
 // 등록해 새 토큰을 받은 뒤 한 번 더 호출한다 (flow.md ③: "재시작하거나
-// 체크인에서 401을 받으면 다시 등록한다"). call마다 새 요청 ID를 담은 ctx를
-// 넘기고, 마지막 call의 요청 ID를 반환한다.
+// 체크인에서 401을 받으면 다시 등록한다"). call마다 새 요청 ID를 쓰고,
+// 마지막 call의 요청 ID를 반환한다.
 func (m *Machine) callWithReregister(ctx context.Context, call func(context.Context) error) (string, error) {
-	reqCtx, requestID := newRequestContext(ctx)
-	err := call(reqCtx)
+	requestID, err := callWithRequestID(ctx, call)
 
 	var apiErr *otaclient.APIError
 	if errors.As(err, &apiErr) && apiErr.Code == otaclient.CodeUnauthorized {
 		if regErr := m.register(ctx); regErr != nil {
-			return requestID, fmt.Errorf("re-register after unauthorized: %w", regErr)
+			return "", fmt.Errorf("re-register after unauthorized: %w", regErr)
 		}
-		reqCtx, requestID = newRequestContext(ctx)
-		err = call(reqCtx)
+		requestID, err = callWithRequestID(ctx, call)
 	}
 	return requestID, err
 }

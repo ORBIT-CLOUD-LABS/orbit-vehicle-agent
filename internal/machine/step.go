@@ -23,10 +23,7 @@ const (
 // field는 s를 step 로그 필드로 바꾼다. 단계를 정할 수 없는 빈 값이면 필드를
 // 남기지 않는다.
 func (s step) field() zap.Field {
-	if s == "" {
-		return zap.Skip()
-	}
-	return zap.String("step", string(s))
+	return optionalString("step", string(s))
 }
 
 // stepOfResult는 업데이트 결과가 정해진 단계를 반환한다. flow.md §3에서

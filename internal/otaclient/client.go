@@ -173,18 +173,7 @@ func (c *Client) GetManifest(ctx context.Context, vehicleID string, campaignID i
 	return resp, nil
 }
 
-// do는 요청을 보내고, ctx에 요청 ID가 있으면 헤더로 실은 뒤 실패 에러에도
-// 붙여 서버 로그에서 같은 요청을 찾을 수 있게 한다.
 func (c *Client) do(ctx context.Context, method, path, bearerToken string, body, out any) error {
-	requestID, hasRequestID := RequestID(ctx)
-	err := c.send(ctx, method, path, bearerToken, requestID, body, out)
-	if err != nil && hasRequestID {
-		return fmt.Errorf("ota request %s: %w", requestID, err)
-	}
-	return err
-}
-
-func (c *Client) send(ctx context.Context, method, path, bearerToken, requestID string, body, out any) error {
 	var bodyReader io.Reader
 	if body != nil {
 		encoded, err := json.Marshal(body)
@@ -199,7 +188,7 @@ func (c *Client) send(ctx context.Context, method, path, bearerToken, requestID 
 		return fmt.Errorf("build request: %w", err)
 	}
 	req.Header.Set("Authorization", "Bearer "+bearerToken)
-	if requestID != "" {
+	if requestID := RequestID(ctx); requestID != "" {
 		req.Header.Set(requestIDHeader, requestID)
 	}
 	if body != nil {

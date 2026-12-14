@@ -82,16 +82,13 @@ func (m *Machine) downloadFromEdges(ctx context.Context, manifest *otaclient.Man
 		start := time.Now()
 		result, err := m.downloadFromEdge(ctx, manifest, edge.url)
 		if err == nil {
-			fields := []zap.Field{
+			m.logger.Info("download completed",
 				stepDownload.field(),
 				zap.Int64("campaignId", manifest.CampaignID),
+				optionalString("edgeId", edge.edgeID),
 				zap.Int64("fileSize", result.Size),
 				zap.Duration("duration", time.Since(start)),
-			}
-			if edge.edgeID != "" {
-				fields = append(fields, zap.String("edgeId", edge.edgeID))
-			}
-			m.logger.Info("download completed", fields...)
+			)
 		}
 		// 해시가 달라도 이 Edge에서 파일을 받은 사실은 보고한다.
 		if err == nil || downloadFailureReason(err) == state.FailureHashMismatch {
@@ -106,8 +103,8 @@ func (m *Machine) downloadFromEdges(ctx context.Context, manifest *otaclient.Man
 			m.logger.Warn("switching download edge",
 				stepDownload.field(),
 				zap.Int64("campaignId", manifest.CampaignID),
-				zap.String("edgeId", edge.edgeID),
-				zap.String("nextEdgeId", edges[i+1].edgeID),
+				optionalString("edgeId", edge.edgeID),
+				optionalString("nextEdgeId", edges[i+1].edgeID),
 				zap.Error(err),
 			)
 		}

@@ -38,8 +38,7 @@ type fakeOTA struct {
 }
 
 func (f *fakeOTA) recordRequestID(ctx context.Context) {
-	requestID, _ := otaclient.RequestID(ctx)
-	f.requestIDs = append(f.requestIDs, requestID)
+	f.requestIDs = append(f.requestIDs, otaclient.RequestID(ctx))
 }
 
 func (f *fakeOTA) Register(ctx context.Context, _ string, req otaclient.RegisterRequest) (otaclient.RegisterResponse, error) {

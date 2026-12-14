@@ -16,8 +16,9 @@ func WithRequestID(ctx context.Context, requestID string) context.Context {
 	return context.WithValue(ctx, requestIDKey{}, requestID)
 }
 
-// RequestID는 WithRequestID로 ctx에 담은 요청 ID를 반환한다.
-func RequestID(ctx context.Context) (string, bool) {
-	requestID, ok := ctx.Value(requestIDKey{}).(string)
-	return requestID, ok && requestID != ""
+// RequestID는 WithRequestID로 ctx에 담은 요청 ID를 반환한다. 없으면 빈
+// 문자열을 반환한다.
+func RequestID(ctx context.Context) string {
+	requestID, _ := ctx.Value(requestIDKey{}).(string)
+	return requestID
 }

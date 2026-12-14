@@ -709,15 +709,14 @@ func TestMachine_Run_LogsUpdateFlow(t *testing.T) {
 		msg    string
 		fields map[string]any
 	}
-	var got []entry
-	for _, e := range logs.All() {
-		got = append(got, entry{msg: e.Message, fields: e.ContextMap()})
-	}
 	type flow struct{ msg, step string }
+	var got []entry
 	var flows []flow
-	for _, e := range got {
-		step, _ := e.fields["step"].(string)
-		flows = append(flows, flow{msg: e.msg, step: step})
+	for _, e := range logs.All() {
+		fields := e.ContextMap()
+		got = append(got, entry{msg: e.Message, fields: fields})
+		step, _ := fields["step"].(string)
+		flows = append(flows, flow{msg: e.Message, step: step})
 	}
 	require.Equal(t, []flow{
 		{"vehicle registered", "register"},
@@ -809,7 +808,8 @@ func TestMachine_Run_LogsStepOfUpdateResult(t *testing.T) {
 	}
 }
 
-// 다음 주기에 재시도하는 실패 로그에도 실패한 단계를 남긴다.
+// 다음 주기에 재시도하는 실패 로그에도 실패한 단계를 남기고, 서버 로그에서 그
+// 요청을 찾을 수 있게 에러에 요청 ID를 붙인다.
 func TestMachine_Run_LogsStepOfRetriedFailure(t *testing.T) {
 	serverErr := &otaclient.APIError{StatusCode: 500}
 	tests := []struct {
@@ -817,21 +817,25 @@ func TestMachine_Run_LogsStepOfRetriedFailure(t *testing.T) {
 		ota         *fakeOTA
 		wantMessage string
 		wantStep    string
+		// 실패한 요청이 몇 번째 OTA 호출인지 (0은 등록).
+		failedCall int
 	}{
 		{
 			name:        "체크인 실패",
 			ota:         &fakeOTA{checkInErrs: []error{serverErr}},
 			wantMessage: "check-in failed, retrying next cycle",
 			wantStep:    "check_in",
+			failedCall:  1,
 		},
 		{
-			name: "매니페스트 실패",
+			name: "매니페스트 응답 검사 실패",
 			ota: &fakeOTA{
 				checkInResponses: []otaclient.CheckInResponse{{UpdateTarget: true, CampaignID: 1}},
-				manifestErrs:     []error{serverErr},
+				manifestErrs:     []error{errors.New("manifest campaign id 8 does not match requested id 1")},
 			},
 			wantMessage: "fetch manifest failed, retrying next cycle",
 			wantStep:    "manifest",
+			failedCall:  2,
 		},
 	}
 
@@ -854,7 +858,10 @@ func TestMachine_Run_LogsStepOfRetriedFailure(t *testing.T) {
 
 			failures := logs.FilterMessage(tt.wantMessage).All()
 			require.NotEmpty(t, failures)
-			assert.Equal(t, tt.wantStep, failures[0].ContextMap()["step"])
+			fields := failures[0].ContextMap()
+			assert.Equal(t, tt.wantStep, fields["step"])
+			require.Greater(t, len(tt.ota.requestIDs), tt.failedCall)
+			assert.Contains(t, fields["error"], "ota request "+tt.ota.requestIDs[tt.failedCall])
 		})
 	}
 }

@@ -507,21 +507,3 @@ func TestClient_SendsRequestID(t *testing.T) {
 		})
 	}
 }
-
-// 실패한 요청의 에러에 요청 ID를 붙여 서버 로그에서 같은 요청을 찾을 수 있게 하고,
-// 호출자가 APIError로 분류하는 데는 영향을 주지 않는다.
-func TestClient_ErrorIncludesRequestID(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		writeAPIResponse(t, w, http.StatusUnauthorized, otaclient.CodeUnauthorized, "차량 토큰 인증에 실패했습니다.", nil)
-	}))
-	defer server.Close()
-
-	client := otaclient.New(server.URL, server.Client())
-	ctx := otaclient.WithRequestID(context.Background(), "req-1")
-	_, err := client.CheckIn(ctx, "car-0001", "vehicle-token", otaclient.CheckInRequest{CurrentVersion: "1.0.0"})
-
-	require.ErrorContains(t, err, "req-1")
-	var apiErr *otaclient.APIError
-	require.ErrorAs(t, err, &apiErr)
-	assert.Equal(t, otaclient.CodeUnauthorized, apiErr.Code)
-}
