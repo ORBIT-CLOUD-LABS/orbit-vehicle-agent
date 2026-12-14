@@ -31,7 +31,10 @@ git push origin v1.0.0
 | 메시지 | 언제 | 주요 필드 |
 | --- | --- | --- |
 | `agent starting` | 시작 | `initialVersion` |
-| `vehicle registered` | 등록·재등록 성공 | `currentVersion` |
+| `vehicle registered` | 등록·재등록 성공 | `currentVersion`, `requestId` |
 | `state changed` | 상태 전이 (`IDLE`·`DOWNLOADING`·`INSTALLING`) | `from`, `to`, `campaignId`, `targetVersion`, `edgeId` |
 | `update finished` | 업데이트 결과 저장 | `campaignId`, `result`, `failureReason`, `edgeId` |
-| `update result reported` | 체크인으로 결과 보고 뒤 지움 | `campaignId` |
+| `update result reported` | 체크인으로 결과 보고 뒤 지움 | `campaignId`, `requestId` |
+
+OTA 서버 요청마다 새 요청 ID를 `X-Request-Id` 헤더로 보낸다. 서버는 이 값을 자기 로그의 `requestId` 로 남기므로,
+차량 로그의 `requestId` 로 서버 로그에서 같은 요청을 찾을 수 있다. 실패한 요청은 에러 메시지에 `ota request <요청 ID>` 로 붙는다.

@@ -724,4 +724,40 @@ func TestMachine_Run_LogsRegistrationTransitionsAndResult(t *testing.T) {
 	assert.Equal(t, "update finished", got[4].msg)
 	assert.Equal(t, "SUCCEEDED", got[4].fields["result"])
 	assert.Equal(t, "update result reported", got[5].msg)
+	assert.Equal(t, int64(1), got[5].fields["campaignId"])
+
+	// 호출 순서: 등록, 체크인, 매니페스트, 결과를 보고한 체크인.
+	// 서버 로그와 이을 수 있도록 실제로 보낸 요청 ID를 로그에 남긴다.
+	require.Len(t, ota.requestIDs, 4)
+	assert.Equal(t, ota.requestIDs[0], got[0].fields["requestId"])
+	assert.Equal(t, ota.requestIDs[3], got[5].fields["requestId"])
+}
+
+// 요청마다 새 요청 ID를 보내 서버 로그에서 요청 하나를 구분할 수 있게 한다.
+func TestMachine_Run_SendsUniqueRequestIDPerCall(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	ota := &fakeOTA{
+		registerResponses: []otaclient.RegisterResponse{{VehicleToken: "tok-1"}, {VehicleToken: "tok-2"}},
+		checkInErrs:       []error{&otaclient.APIError{StatusCode: 401, Code: otaclient.CodeUnauthorized}, nil},
+	}
+	ota.onCheckIn = func(n int) {
+		if n == 1 {
+			cancel()
+		}
+	}
+	store := &fakeStore{load: state.Snapshot{VehicleID: "v1", Status: state.StatusIdle, CurrentVersion: "1.0.0"}}
+	m := machine.New(ota, &fakeDownloader{}, &fakeInstaller{}, store, &fakeSignatureVerifier{}, nil, testIdentity, "enroll-key", fastCheckIn)
+
+	require.ErrorIs(t, runMachine(t, m, ctx, "1.0.0"), context.Canceled)
+
+	// 등록, 401을 받은 체크인, 재등록, 다시 보낸 체크인.
+	require.Len(t, ota.requestIDs, 4)
+	seen := make(map[string]struct{})
+	for _, requestID := range ota.requestIDs {
+		assert.Regexp(t, `^[A-Za-z0-9._-]{1,64}$`, requestID, "서버가 받는 요청 ID 형식이어야 한다")
+		seen[requestID] = struct{}{}
+	}
+	assert.Len(t, seen, len(ota.requestIDs))
 }

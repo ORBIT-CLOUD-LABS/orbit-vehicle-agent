@@ -6,6 +6,7 @@ package machine
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"maps"
@@ -184,16 +185,21 @@ func (m *Machine) resume(ctx context.Context) {
 // 대상이면 다음 체크인 전에 업데이트를 수행한다. 다음 tick까지 기다릴 시간을
 // 반환한다.
 func (m *Machine) tick(ctx context.Context) time.Duration {
-	resp, err := m.checkIn(ctx)
+	resp, requestID, err := m.checkIn(ctx)
 	if err != nil {
 		m.logger.Warn("check-in failed, retrying next cycle", zap.Error(err))
 		return m.checkInInterval
 	}
 
-	if m.snap.LastUpdate != nil {
+	if reported := m.snap.LastUpdate; reported != nil {
 		cleared := m.snap
 		cleared.LastUpdate = nil
-		m.save(ctx, cleared)
+		if m.save(ctx, cleared) {
+			m.logger.Info("update result reported",
+				zap.Int64("campaignId", reported.CampaignID),
+				zap.String("requestId", requestID),
+			)
+		}
 	}
 
 	if resp.UpdateTarget {
@@ -436,13 +442,19 @@ func (m *Machine) logTransition(prev, next state.Snapshot) {
 		}
 		m.logger.Info("update finished", fields...)
 	}
-	if prev.LastUpdate != nil && next.LastUpdate == nil {
-		m.logger.Info("update result reported", zap.Int64("campaignId", prev.LastUpdate.CampaignID))
-	}
+}
+
+// newRequestContext는 OTA 서버 요청 하나에 쓸 요청 ID를 만들어 ctx에 담는다.
+// 서버는 이 ID를 자기 로그에 이어 쓰므로, 같은 ID를 차량 로그에도 남기면
+// 양쪽 로그를 이어 볼 수 있다. 재시도·재등록도 요청마다 새 ID를 쓴다.
+func newRequestContext(ctx context.Context) (context.Context, string) {
+	requestID := rand.Text()
+	return otaclient.WithRequestID(ctx, requestID), requestID
 }
 
 // register는 차량을 등록하고 받은 토큰을 메모리에 둔다.
 func (m *Machine) register(ctx context.Context) error {
+	ctx, requestID := newRequestContext(ctx)
 	resp, err := m.ota.Register(ctx, m.enrollmentKey, otaclient.RegisterRequest{
 		VehicleID:      m.identity.VehicleID,
 		Model:          m.identity.Model,
@@ -455,27 +467,34 @@ func (m *Machine) register(ctx context.Context) error {
 		return err
 	}
 	m.vehicleToken = resp.VehicleToken
-	m.logger.Info("vehicle registered", zap.String("currentVersion", m.snap.CurrentVersion))
+	m.logger.Info("vehicle registered",
+		zap.String("currentVersion", m.snap.CurrentVersion),
+		zap.String("requestId", requestID),
+	)
 	return nil
 }
 
 // callWithReregister는 call을 호출하고, CodeUnauthorized로 실패하면 다시
 // 등록해 새 토큰을 받은 뒤 한 번 더 호출한다 (flow.md ③: "재시작하거나
-// 체크인에서 401을 받으면 다시 등록한다").
-func (m *Machine) callWithReregister(ctx context.Context, call func() error) error {
-	err := call()
+// 체크인에서 401을 받으면 다시 등록한다"). call마다 새 요청 ID를 담은 ctx를
+// 넘기고, 마지막 call의 요청 ID를 반환한다.
+func (m *Machine) callWithReregister(ctx context.Context, call func(context.Context) error) (string, error) {
+	reqCtx, requestID := newRequestContext(ctx)
+	err := call(reqCtx)
 
 	var apiErr *otaclient.APIError
 	if errors.As(err, &apiErr) && apiErr.Code == otaclient.CodeUnauthorized {
 		if regErr := m.register(ctx); regErr != nil {
-			return fmt.Errorf("re-register after unauthorized: %w", regErr)
+			return requestID, fmt.Errorf("re-register after unauthorized: %w", regErr)
 		}
-		err = call()
+		reqCtx, requestID = newRequestContext(ctx)
+		err = call(reqCtx)
 	}
-	return err
+	return requestID, err
 }
 
-func (m *Machine) checkIn(ctx context.Context) (otaclient.CheckInResponse, error) {
+// checkIn은 체크인하고, 응답과 함께 그 요청의 요청 ID를 반환한다.
+func (m *Machine) checkIn(ctx context.Context) (otaclient.CheckInResponse, string, error) {
 	req := otaclient.CheckInRequest{
 		CurrentVersion: m.snap.CurrentVersion,
 		LastUpdate:     toAPILastUpdate(m.snap.LastUpdate),
@@ -490,17 +509,17 @@ func (m *Machine) checkIn(ctx context.Context) (otaclient.CheckInResponse, error
 	}
 
 	var resp otaclient.CheckInResponse
-	err := m.callWithReregister(ctx, func() error {
+	requestID, err := m.callWithReregister(ctx, func(ctx context.Context) error {
 		var innerErr error
 		resp, innerErr = m.ota.CheckIn(ctx, m.identity.VehicleID, m.vehicleToken, req)
 		return innerErr
 	})
-	return resp, err
+	return resp, requestID, err
 }
 
 func (m *Machine) getManifest(ctx context.Context, campaignID int64) (otaclient.Manifest, error) {
 	var resp otaclient.Manifest
-	err := m.callWithReregister(ctx, func() error {
+	_, err := m.callWithReregister(ctx, func(ctx context.Context) error {
 		var innerErr error
 		resp, innerErr = m.ota.GetManifest(ctx, m.identity.VehicleID, campaignID, m.vehicleToken)
 		return innerErr
