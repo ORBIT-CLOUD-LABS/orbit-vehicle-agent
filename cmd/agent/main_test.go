@@ -18,7 +18,9 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest"
+	"go.uber.org/zap/zaptest/observer"
 
 	"github.com/ORBIT-CLOUD-LABS/orbit-vehicle-agent/internal/config"
 	"github.com/ORBIT-CLOUD-LABS/orbit-vehicle-agent/internal/firmwaresignature"
@@ -186,8 +188,15 @@ func testRunEndToEnd(t *testing.T, acceptsSignature bool, mode config.LocationMo
 			}))
 		}
 	}
-	err := runAgent(ctx, zaptest.NewLogger(t))
+	core, logs := observer.New(zap.InfoLevel)
+	logger := zap.New(zapcore.NewTee(core, zaptest.NewLogger(t).Core()))
+	err := runAgent(ctx, logger)
 	require.NoError(t, err, "종료 신호(컨텍스트 취소)로 끝난 정상 종료는 에러를 반환하지 않아야 한다")
+
+	require.NotEmpty(t, logs.All())
+	for _, entry := range logs.All() {
+		assert.Equal(t, vehicleID, entry.ContextMap()["vehicleId"], "로그 %q에 vehicleId가 없다", entry.Message)
+	}
 
 	require.Equal(t, int32(2), checkInCalls.Load())
 

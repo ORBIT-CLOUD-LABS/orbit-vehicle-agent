@@ -216,9 +216,9 @@ func (m *Machine) performUpdate(ctx context.Context, campaignID int64) {
 		(rejection.MissingKeyID == "" || !m.verifier.HasKey(rejection.MissingKeyID)) {
 		if _, logged := m.loggedSignatureSkips[campaignID]; !logged {
 			m.logger.Info("skipping campaign after firmware signature rejection",
-				zap.Int64("campaign_id", campaignID),
-				zap.String("failure_reason", string(state.FailureSignatureInvalid)),
-				zap.String("missing_key_id", rejection.MissingKeyID),
+				zap.Int64("campaignId", campaignID),
+				zap.String("failureReason", string(state.FailureSignatureInvalid)),
+				zap.String("missingKeyId", rejection.MissingKeyID),
 			)
 			m.loggedSignatureSkips[campaignID] = struct{}{}
 		}
@@ -408,15 +408,15 @@ func (m *Machine) logTransition(prev, next state.Snapshot) {
 		fields := []zap.Field{
 			zap.String("from", string(prev.Status)),
 			zap.String("to", string(next.Status)),
-			zap.String("current_version", next.CurrentVersion),
+			zap.String("currentVersion", next.CurrentVersion),
 		}
 		if p := next.PendingUpdate; p != nil {
 			fields = append(fields,
-				zap.Int64("campaign_id", p.CampaignID),
-				zap.String("target_version", p.TargetVersion),
+				zap.Int64("campaignId", p.CampaignID),
+				zap.String("targetVersion", p.TargetVersion),
 			)
 			if p.EdgeID != "" {
-				fields = append(fields, zap.String("edge_id", p.EdgeID))
+				fields = append(fields, zap.String("edgeId", p.EdgeID))
 			}
 		}
 		m.logger.Info("state changed", fields...)
@@ -424,20 +424,20 @@ func (m *Machine) logTransition(prev, next state.Snapshot) {
 	if next.LastUpdate != nil && next.LastUpdate != prev.LastUpdate {
 		u := next.LastUpdate
 		fields := []zap.Field{
-			zap.Int64("campaign_id", u.CampaignID),
+			zap.Int64("campaignId", u.CampaignID),
 			zap.String("result", string(u.Result)),
-			zap.String("current_version", next.CurrentVersion),
+			zap.String("currentVersion", next.CurrentVersion),
 		}
 		if u.FailureReason != "" {
-			fields = append(fields, zap.String("failure_reason", string(u.FailureReason)))
+			fields = append(fields, zap.String("failureReason", string(u.FailureReason)))
 		}
 		if u.EdgeID != "" {
-			fields = append(fields, zap.String("edge_id", u.EdgeID))
+			fields = append(fields, zap.String("edgeId", u.EdgeID))
 		}
 		m.logger.Info("update finished", fields...)
 	}
 	if prev.LastUpdate != nil && next.LastUpdate == nil {
-		m.logger.Info("update result reported", zap.Int64("campaign_id", prev.LastUpdate.CampaignID))
+		m.logger.Info("update result reported", zap.Int64("campaignId", prev.LastUpdate.CampaignID))
 	}
 }
 
@@ -455,7 +455,7 @@ func (m *Machine) register(ctx context.Context) error {
 		return err
 	}
 	m.vehicleToken = resp.VehicleToken
-	m.logger.Info("vehicle registered", zap.String("current_version", m.snap.CurrentVersion))
+	m.logger.Info("vehicle registered", zap.String("currentVersion", m.snap.CurrentVersion))
 	return nil
 }
 

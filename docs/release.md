@@ -26,11 +26,12 @@ git push origin v1.0.0
 ## 로그
 
 에이전트는 JSON 로그(zap)를 표준 출력에 쓴다. 부하 시험에서 흐름을 따라가는 Info 로그는 아래와 같다.
+필드 이름은 orbit-server 로그(`LogKeys`)와 같은 camelCase 이고, 시작 실패 로그(`agent stopped`)를 뺀 모든 줄에 `vehicleId` 가 붙는다.
 
 | 메시지 | 언제 | 주요 필드 |
 | --- | --- | --- |
-| `agent starting` | 시작 | `vehicle_id`, `initial_version` |
-| `vehicle registered` | 등록·재등록 성공 | `current_version` |
-| `state changed` | 상태 전이 (`IDLE`·`DOWNLOADING`·`INSTALLING`) | `from`, `to`, `campaign_id`, `target_version`, `edge_id` |
-| `update finished` | 업데이트 결과 저장 | `campaign_id`, `result`, `failure_reason`, `edge_id` |
-| `update result reported` | 체크인으로 결과 보고 뒤 지움 | `campaign_id` |
+| `agent starting` | 시작 | `initialVersion` |
+| `vehicle registered` | 등록·재등록 성공 | `currentVersion` |
+| `state changed` | 상태 전이 (`IDLE`·`DOWNLOADING`·`INSTALLING`) | `from`, `to`, `campaignId`, `targetVersion`, `edgeId` |
+| `update finished` | 업데이트 결과 저장 | `campaignId`, `result`, `failureReason`, `edgeId` |
+| `update result reported` | 체크인으로 결과 보고 뒤 지움 | `campaignId` |

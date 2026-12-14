@@ -54,9 +54,9 @@ func (m *Machine) canInstallVersion(ctx context.Context, pending *state.PendingU
 		m.recordFailure(ctx, pending.CampaignID, pending.EdgeID, state.FailureDowngradeRejected, detail)
 	case comparison == 0:
 		m.logger.Info("skipping firmware installation because target version matches current version",
-			zap.Int64("campaign_id", pending.CampaignID),
-			zap.String("current_version", m.snap.CurrentVersion),
-			zap.String("target_version", pending.TargetVersion),
+			zap.Int64("campaignId", pending.CampaignID),
+			zap.String("currentVersion", m.snap.CurrentVersion),
+			zap.String("targetVersion", pending.TargetVersion),
 		)
 		m.backToIdle(ctx)
 	default:
