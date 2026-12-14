@@ -9,6 +9,8 @@ import (
 	"net/http"
 	"time"
 
+	"go.uber.org/zap"
+
 	"github.com/ORBIT-CLOUD-LABS/orbit-vehicle-agent/internal/downloader"
 	"github.com/ORBIT-CLOUD-LABS/orbit-vehicle-agent/internal/otaclient"
 	"github.com/ORBIT-CLOUD-LABS/orbit-vehicle-agent/internal/state"
@@ -76,14 +78,38 @@ func (m *Machine) downloadFromEdges(ctx context.Context, manifest *otaclient.Man
 	}
 
 	var lastErr error
-	for _, edge := range edges {
+	for i, edge := range edges {
+		start := time.Now()
 		result, err := m.downloadFromEdge(ctx, manifest, edge.url)
+		if err == nil {
+			fields := []zap.Field{
+				stepDownload.field(),
+				zap.Int64("campaignId", manifest.CampaignID),
+				zap.Int64("fileSize", result.Size),
+				zap.Duration("duration", time.Since(start)),
+			}
+			if edge.edgeID != "" {
+				fields = append(fields, zap.String("edgeId", edge.edgeID))
+			}
+			m.logger.Info("download completed", fields...)
+		}
 		// 해시가 달라도 이 Edge에서 파일을 받은 사실은 보고한다.
 		if err == nil || downloadFailureReason(err) == state.FailureHashMismatch {
 			return edgeDownloadResult{Result: result, edgeID: edge.edgeID}, err
 		}
 		if ctx.Err() != nil || !canSwitchEdge(err) {
 			return edgeDownloadResult{}, err
+		}
+		// 마지막 Edge의 에러는 호출자에게 반환하므로, 다음 Edge로 넘어가며
+		// 버리는 에러만 남긴다.
+		if i+1 < len(edges) {
+			m.logger.Warn("switching download edge",
+				stepDownload.field(),
+				zap.Int64("campaignId", manifest.CampaignID),
+				zap.String("edgeId", edge.edgeID),
+				zap.String("nextEdgeId", edges[i+1].edgeID),
+				zap.Error(err),
+			)
 		}
 		lastErr = err
 	}

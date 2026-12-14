@@ -316,8 +316,9 @@ const (
 )
 
 func (m *Machine) fetchManifest(ctx context.Context, campaignID int64) (otaclient.Manifest, manifestOutcome, error) {
-	manifest, err := m.getManifest(ctx, campaignID)
+	manifest, requestID, err := m.getManifest(ctx, campaignID)
 	if err == nil {
+		m.logManifest(manifest, requestID)
 		return manifest, manifestOK, nil
 	}
 
@@ -329,6 +330,23 @@ func (m *Machine) fetchManifest(ctx context.Context, campaignID int64) (otaclien
 		}
 	}
 	return otaclient.Manifest{}, manifestError, err
+}
+
+// logManifest는 서버가 내려 준 매니페스트를 남긴다. 서버의 매니페스트 발급
+// 로그와 같은 요청 ID로 이어 보고, 어느 Edge를 배정받았는지 알 수 있게 한다.
+func (m *Machine) logManifest(manifest otaclient.Manifest, requestID string) {
+	fields := []zap.Field{
+		stepManifest.field(),
+		zap.Int64("campaignId", manifest.CampaignID),
+		zap.String("targetVersion", manifest.TargetVersion),
+		zap.Int64("fileSize", manifest.FileSize),
+		zap.Int("fallbackEdgeCount", len(manifest.FallbackURLs)),
+		zap.String("requestId", requestID),
+	}
+	if manifest.Edge != nil {
+		fields = append(fields, zap.String("edgeId", manifest.Edge.EdgeID))
+	}
+	m.logger.Info("manifest received", fields...)
 }
 
 // recordFailure는 실패한 업데이트 결과를 저장하고 IDLE로 돌아가, 다음
@@ -534,14 +552,15 @@ func (m *Machine) checkIn(ctx context.Context) (otaclient.CheckInResponse, strin
 	return resp, requestID, err
 }
 
-func (m *Machine) getManifest(ctx context.Context, campaignID int64) (otaclient.Manifest, error) {
+// getManifest는 매니페스트를 받고, 응답과 함께 그 요청의 요청 ID를 반환한다.
+func (m *Machine) getManifest(ctx context.Context, campaignID int64) (otaclient.Manifest, string, error) {
 	var resp otaclient.Manifest
-	_, err := m.callWithReregister(ctx, func(ctx context.Context) error {
+	requestID, err := m.callWithReregister(ctx, func(ctx context.Context) error {
 		var innerErr error
 		resp, innerErr = m.ota.GetManifest(ctx, m.identity.VehicleID, campaignID, m.vehicleToken)
 		return innerErr
 	})
-	return resp, err
+	return resp, requestID, err
 }
 
 func toAPILastUpdate(last *state.LastUpdate) *otaclient.LastUpdate {

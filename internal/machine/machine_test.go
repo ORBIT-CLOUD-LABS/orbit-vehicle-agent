@@ -667,9 +667,9 @@ func TestMachine_Run_WithCheckInInterval_OverridesDefaultInterval(t *testing.T) 
 	assert.Len(t, ota.checkInCalls, 2)
 }
 
-// 부하 시험에서 차량 흐름을 로그로 따라갈 수 있게, 등록과 상태 전이, 업데이트
-// 결과를 Info 로그로 남긴다.
-func TestMachine_Run_LogsRegistrationTransitionsAndResult(t *testing.T) {
+// 부하 시험에서 차량 흐름을 로그로 따라갈 수 있게, 업데이트 한 번의 등록부터
+// 결과 보고까지를 단계별 Info 로그로 남긴다.
+func TestMachine_Run_LogsUpdateFlow(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -684,7 +684,10 @@ func TestMachine_Run_LogsRegistrationTransitionsAndResult(t *testing.T) {
 			TargetVersion: "1.1.0",
 			FileSize:      10,
 			SHA256:        "abc",
+			Edge:          &otaclient.ManifestEdge{EdgeID: "edge-seoul"},
 			DownloadURL:   "https://cdn.example/cmp-1",
+			FallbackURLs:  []otaclient.FallbackURL{{EdgeID: "edge-daejeon", URL: "https://cdn-daejeon.example/cmp-1"}},
+			KeyID:         "v1",
 		}},
 	}
 	ota.onCheckIn = func(n int) {
@@ -710,33 +713,47 @@ func TestMachine_Run_LogsRegistrationTransitionsAndResult(t *testing.T) {
 	for _, e := range logs.All() {
 		got = append(got, entry{msg: e.Message, fields: e.ContextMap()})
 	}
-	require.Len(t, got, 6)
-	var steps []any
+	type flow struct{ msg, step string }
+	var flows []flow
 	for _, e := range got {
-		steps = append(steps, e.fields["step"])
+		step, _ := e.fields["step"].(string)
+		flows = append(flows, flow{msg: e.msg, step: step})
 	}
-	assert.Equal(t, []any{"register", "download", "install", "install", "install", "report"}, steps)
-	assert.Equal(t, "vehicle registered", got[0].msg)
-	assert.Equal(t, "state changed", got[1].msg)
-	assert.Equal(t, "IDLE", got[1].fields["from"])
-	assert.Equal(t, "DOWNLOADING", got[1].fields["to"])
-	assert.Equal(t, int64(1), got[1].fields["campaignId"])
-	assert.Equal(t, "1.1.0", got[1].fields["targetVersion"])
-	assert.Equal(t, "state changed", got[2].msg)
-	assert.Equal(t, "INSTALLING", got[2].fields["to"])
-	assert.Equal(t, "state changed", got[3].msg)
-	assert.Equal(t, "IDLE", got[3].fields["to"])
-	assert.Equal(t, "1.1.0", got[3].fields["currentVersion"])
-	assert.Equal(t, "update finished", got[4].msg)
-	assert.Equal(t, "SUCCEEDED", got[4].fields["result"])
-	assert.Equal(t, "update result reported", got[5].msg)
-	assert.Equal(t, int64(1), got[5].fields["campaignId"])
+	require.Equal(t, []flow{
+		{"vehicle registered", "register"},
+		{"manifest received", "manifest"},
+		{"state changed", "download"},
+		{"download completed", "download"},
+		{"firmware signature verified", "verify"},
+		{"state changed", "install"},
+		{"state changed", "install"},
+		{"update finished", "install"},
+		{"update result reported", "report"},
+	}, flows)
+
+	manifest := got[1].fields
+	assert.Equal(t, int64(1), manifest["campaignId"])
+	assert.Equal(t, "1.1.0", manifest["targetVersion"])
+	assert.Equal(t, "edge-seoul", manifest["edgeId"])
+	assert.Equal(t, int64(1), manifest["fallbackEdgeCount"])
+	assert.Equal(t, "IDLE", got[2].fields["from"])
+	assert.Equal(t, "DOWNLOADING", got[2].fields["to"])
+	assert.Equal(t, "edge-seoul", got[3].fields["edgeId"])
+	assert.Equal(t, int64(10), got[3].fields["fileSize"])
+	assert.Contains(t, got[3].fields, "duration")
+	assert.Equal(t, "v1", got[4].fields["keyId"])
+	assert.Equal(t, "INSTALLING", got[5].fields["to"])
+	assert.Equal(t, "IDLE", got[6].fields["to"])
+	assert.Equal(t, "1.1.0", got[6].fields["currentVersion"])
+	assert.Equal(t, "SUCCEEDED", got[7].fields["result"])
+	assert.Equal(t, int64(1), got[8].fields["campaignId"])
 
 	// 호출 순서: 등록, 체크인, 매니페스트, 결과를 보고한 체크인.
 	// 서버 로그와 이을 수 있도록 실제로 보낸 요청 ID를 로그에 남긴다.
 	require.Len(t, ota.requestIDs, 4)
 	assert.Equal(t, ota.requestIDs[0], got[0].fields["requestId"])
-	assert.Equal(t, ota.requestIDs[3], got[5].fields["requestId"])
+	assert.Equal(t, ota.requestIDs[2], got[1].fields["requestId"])
+	assert.Equal(t, ota.requestIDs[3], got[8].fields["requestId"])
 }
 
 // 업데이트 결과 로그에는 결과가 정해진 단계를 남긴다 (flow.md §3: 해시·서명·버전

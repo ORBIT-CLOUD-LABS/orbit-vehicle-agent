@@ -40,6 +40,12 @@ func (m *Machine) verifySignature(ctx context.Context, pending *state.PendingUpd
 		m.save(ctx, next)
 		return false
 	}
+	m.logger.Info("firmware signature verified",
+		stepVerify.field(),
+		zap.Int64("campaignId", pending.CampaignID),
+		zap.String("targetVersion", pending.TargetVersion),
+		zap.String("keyId", verification.KeyID),
+	)
 	return true
 }
 

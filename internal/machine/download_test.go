@@ -12,6 +12,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 
 	"github.com/ORBIT-CLOUD-LABS/orbit-vehicle-agent/internal/downloader"
 	"github.com/ORBIT-CLOUD-LABS/orbit-vehicle-agent/internal/machine"
@@ -287,6 +289,49 @@ func TestMachine_Run_ManifestRefreshPaused_GoesIdleWithoutFailureResult(t *testi
 	assert.Nil(t, ota.checkInCalls[1].LastUpdate, "다음 체크인에 실패를 보고하지 않아야 한다")
 	assert.Empty(t, dl.calls)
 	assert.Empty(t, inst.calls)
+}
+
+// 다음 Edge로 넘어갈 때 버리는 실패와, 실제로 파일을 받은 Edge를 로그로 남긴다.
+func TestMachine_Run_LogsEdgeSwitchAndDownload(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	ota := &fakeOTA{
+		registerResponses: []otaclient.RegisterResponse{{VehicleToken: "tok-1"}},
+		checkInResponses:  []otaclient.CheckInResponse{{UpdateTarget: true, CampaignID: 1}, {}},
+		manifestResponses: []otaclient.Manifest{{
+			CampaignID:    1,
+			TargetVersion: "1.1.0",
+			Edge:          &otaclient.ManifestEdge{EdgeID: "edge-seoul"},
+			DownloadURL:   "https://cdn-seoul.example/cmp-1",
+			FallbackURLs:  []otaclient.FallbackURL{{EdgeID: "edge-daejeon", URL: "https://cdn-daejeon.example/cmp-1"}},
+		}},
+	}
+	ota.onCheckIn = func(n int) {
+		if n == 1 {
+			cancel()
+		}
+	}
+	dl := &fakeDownloader{
+		results: []downloader.Result{{}, {Path: "/data/downloads/1.bin", Size: 10}},
+		errs:    []error{&downloader.HTTPError{StatusCode: http.StatusServiceUnavailable}, nil},
+	}
+	store := &fakeStore{load: state.Snapshot{VehicleID: "v1", Status: state.StatusIdle, CurrentVersion: "1.0.0"}}
+	core, logs := observer.New(zap.InfoLevel)
+	m := machine.New(ota, dl, &fakeInstaller{}, store, &fakeSignatureVerifier{}, zap.New(core), testIdentity, "enroll-key", fastCheckIn)
+
+	require.ErrorIs(t, runMachine(t, m, ctx, "1.0.0"), context.Canceled)
+
+	switches := logs.FilterMessage("switching download edge").All()
+	require.Len(t, switches, 1)
+	assert.Equal(t, zap.WarnLevel, switches[0].Level)
+	assert.Equal(t, "download", switches[0].ContextMap()["step"])
+	assert.Equal(t, "edge-seoul", switches[0].ContextMap()["edgeId"])
+	assert.Equal(t, "edge-daejeon", switches[0].ContextMap()["nextEdgeId"])
+
+	completed := logs.FilterMessage("download completed").All()
+	require.Len(t, completed, 1)
+	assert.Equal(t, "edge-daejeon", completed[0].ContextMap()["edgeId"])
 }
 
 type edgeRoundTripper func(*http.Request) (*http.Response, error)
