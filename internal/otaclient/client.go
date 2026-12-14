@@ -188,6 +188,9 @@ func (c *Client) do(ctx context.Context, method, path, bearerToken string, body,
 		return fmt.Errorf("build request: %w", err)
 	}
 	req.Header.Set("Authorization", "Bearer "+bearerToken)
+	if requestID := RequestID(ctx); requestID != "" {
+		req.Header.Set(requestIDHeader, requestID)
+	}
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}

@@ -2,6 +2,7 @@ package machine_test
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -666,9 +667,9 @@ func TestMachine_Run_WithCheckInInterval_OverridesDefaultInterval(t *testing.T) 
 	assert.Len(t, ota.checkInCalls, 2)
 }
 
-// 부하 시험에서 차량 흐름을 로그로 따라갈 수 있게, 등록과 상태 전이, 업데이트
-// 결과를 Info 로그로 남긴다.
-func TestMachine_Run_LogsRegistrationTransitionsAndResult(t *testing.T) {
+// 부하 시험에서 차량 흐름을 로그로 따라갈 수 있게, 업데이트 한 번의 등록부터
+// 결과 보고까지를 단계별 Info 로그로 남긴다.
+func TestMachine_Run_LogsUpdateFlow(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -683,7 +684,10 @@ func TestMachine_Run_LogsRegistrationTransitionsAndResult(t *testing.T) {
 			TargetVersion: "1.1.0",
 			FileSize:      10,
 			SHA256:        "abc",
+			Edge:          &otaclient.ManifestEdge{EdgeID: "edge-seoul"},
 			DownloadURL:   "https://cdn.example/cmp-1",
+			FallbackURLs:  []otaclient.FallbackURL{{EdgeID: "edge-daejeon", URL: "https://cdn-daejeon.example/cmp-1"}},
+			KeyID:         "v1",
 		}},
 	}
 	ota.onCheckIn = func(n int) {
@@ -705,23 +709,188 @@ func TestMachine_Run_LogsRegistrationTransitionsAndResult(t *testing.T) {
 		msg    string
 		fields map[string]any
 	}
+	type flow struct{ msg, step string }
 	var got []entry
+	var flows []flow
 	for _, e := range logs.All() {
-		got = append(got, entry{msg: e.Message, fields: e.ContextMap()})
+		fields := e.ContextMap()
+		got = append(got, entry{msg: e.Message, fields: fields})
+		step, _ := fields["step"].(string)
+		flows = append(flows, flow{msg: e.Message, step: step})
 	}
-	require.Len(t, got, 6)
-	assert.Equal(t, "vehicle registered", got[0].msg)
-	assert.Equal(t, "state changed", got[1].msg)
-	assert.Equal(t, "IDLE", got[1].fields["from"])
-	assert.Equal(t, "DOWNLOADING", got[1].fields["to"])
-	assert.Equal(t, int64(1), got[1].fields["campaign_id"])
-	assert.Equal(t, "1.1.0", got[1].fields["target_version"])
-	assert.Equal(t, "state changed", got[2].msg)
-	assert.Equal(t, "INSTALLING", got[2].fields["to"])
-	assert.Equal(t, "state changed", got[3].msg)
-	assert.Equal(t, "IDLE", got[3].fields["to"])
-	assert.Equal(t, "1.1.0", got[3].fields["current_version"])
-	assert.Equal(t, "update finished", got[4].msg)
-	assert.Equal(t, "SUCCEEDED", got[4].fields["result"])
-	assert.Equal(t, "update result reported", got[5].msg)
+	require.Equal(t, []flow{
+		{"vehicle registered", "register"},
+		{"manifest received", "manifest"},
+		{"state changed", "download"},
+		{"download completed", "download"},
+		{"firmware signature verified", "verify"},
+		{"state changed", "install"},
+		{"state changed", "install"},
+		{"update finished", "install"},
+		{"update result reported", "report"},
+	}, flows)
+
+	manifest := got[1].fields
+	assert.Equal(t, int64(1), manifest["campaignId"])
+	assert.Equal(t, "1.1.0", manifest["targetVersion"])
+	assert.Equal(t, "edge-seoul", manifest["edgeId"])
+	assert.Equal(t, int64(1), manifest["fallbackEdgeCount"])
+	assert.Equal(t, "IDLE", got[2].fields["from"])
+	assert.Equal(t, "DOWNLOADING", got[2].fields["to"])
+	assert.Equal(t, "edge-seoul", got[3].fields["edgeId"])
+	assert.Equal(t, int64(10), got[3].fields["fileSize"])
+	assert.Contains(t, got[3].fields, "duration")
+	assert.Equal(t, "v1", got[4].fields["keyId"])
+	assert.Equal(t, "INSTALLING", got[5].fields["to"])
+	assert.Equal(t, "IDLE", got[6].fields["to"])
+	assert.Equal(t, "1.1.0", got[6].fields["currentVersion"])
+	assert.Equal(t, "SUCCEEDED", got[7].fields["result"])
+	assert.Equal(t, int64(1), got[8].fields["campaignId"])
+
+	// 호출 순서: 등록, 체크인, 매니페스트, 결과를 보고한 체크인.
+	// 서버 로그와 이을 수 있도록 실제로 보낸 요청 ID를 로그에 남긴다.
+	require.Len(t, ota.requestIDs, 4)
+	assert.Equal(t, ota.requestIDs[0], got[0].fields["requestId"])
+	assert.Equal(t, ota.requestIDs[2], got[1].fields["requestId"])
+	assert.Equal(t, ota.requestIDs[3], got[8].fields["requestId"])
+}
+
+// 업데이트 결과 로그에는 결과가 정해진 단계를 남긴다 (flow.md §3: 해시·서명·버전
+// 확인은 검증, 설치 성공·실패는 설치).
+func TestMachine_Run_LogsStepOfUpdateResult(t *testing.T) {
+	tests := []struct {
+		name        string
+		target      string
+		downloadErr error
+		verifyErr   error
+		installErr  error
+		wantStep    string
+	}{
+		{name: "다운로드 실패", target: "1.1.0", downloadErr: errors.New("connection refused"), wantStep: "download"},
+		{name: "해시 불일치", target: "1.1.0", downloadErr: &downloader.Error{Reason: downloader.FailureHashMismatch, Err: errors.New("sha256 mismatch")}, wantStep: "verify"},
+		{name: "서명 불일치", target: "1.1.0", verifyErr: errors.New("bad signature"), wantStep: "verify"},
+		{name: "다운그레이드 거부", target: "0.9.0", wantStep: "verify"},
+		{name: "설치 실패", target: "1.1.0", installErr: errors.New("disk full"), wantStep: "install"},
+		{name: "성공", target: "1.1.0", wantStep: "install"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			ota := &fakeOTA{
+				registerResponses: []otaclient.RegisterResponse{{VehicleToken: "tok-1"}},
+				checkInResponses:  []otaclient.CheckInResponse{{UpdateTarget: true, CampaignID: 1}, {}},
+				manifestResponses: []otaclient.Manifest{{CampaignID: 1, TargetVersion: tt.target, DownloadURL: "https://cdn.example/cmp-1"}},
+			}
+			ota.onCheckIn = func(n int) {
+				if n == 1 {
+					cancel()
+				}
+			}
+			dl := &fakeDownloader{results: []downloader.Result{{Path: "/data/downloads/1.bin"}}, errs: []error{tt.downloadErr}}
+			inst := &fakeInstaller{errs: []error{tt.installErr}}
+			store := &fakeStore{load: state.Snapshot{VehicleID: "v1", Status: state.StatusIdle, CurrentVersion: "1.0.0"}}
+			core, logs := observer.New(zap.InfoLevel)
+			m := machine.New(ota, dl, inst, store, &fakeSignatureVerifier{err: tt.verifyErr}, zap.New(core), testIdentity, "enroll-key", fastCheckIn)
+
+			require.ErrorIs(t, runMachine(t, m, ctx, "1.0.0"), context.Canceled)
+
+			finished := logs.FilterMessage("update finished").All()
+			require.Len(t, finished, 1)
+			assert.Equal(t, tt.wantStep, finished[0].ContextMap()["step"])
+
+			toIdle := logs.FilterMessage("state changed").FilterField(zap.String("to", string(state.StatusIdle))).All()
+			require.Len(t, toIdle, 1)
+			assert.Equal(t, tt.wantStep, toIdle[0].ContextMap()["step"])
+		})
+	}
+}
+
+// 다음 주기에 재시도하는 실패 로그에도 실패한 단계를 남기고, 서버 로그에서 그
+// 요청을 찾을 수 있게 에러에 요청 ID를 붙인다.
+func TestMachine_Run_LogsStepOfRetriedFailure(t *testing.T) {
+	serverErr := &otaclient.APIError{StatusCode: 500}
+	tests := []struct {
+		name        string
+		ota         *fakeOTA
+		wantMessage string
+		wantStep    string
+		// 실패한 요청이 몇 번째 OTA 호출인지 (0은 등록).
+		failedCall int
+	}{
+		{
+			name:        "체크인 실패",
+			ota:         &fakeOTA{checkInErrs: []error{serverErr}},
+			wantMessage: "check-in failed, retrying next cycle",
+			wantStep:    "check_in",
+			failedCall:  1,
+		},
+		{
+			name: "매니페스트 응답 검사 실패",
+			ota: &fakeOTA{
+				checkInResponses: []otaclient.CheckInResponse{{UpdateTarget: true, CampaignID: 1}},
+				manifestErrs:     []error{errors.New("manifest campaign id 8 does not match requested id 1")},
+			},
+			wantMessage: "fetch manifest failed, retrying next cycle",
+			wantStep:    "manifest",
+			failedCall:  2,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			tt.ota.registerResponses = []otaclient.RegisterResponse{{VehicleToken: "tok-1"}}
+			tt.ota.onCheckIn = func(n int) {
+				if n == 1 {
+					cancel()
+				}
+			}
+			store := &fakeStore{load: state.Snapshot{VehicleID: "v1", Status: state.StatusIdle, CurrentVersion: "1.0.0"}}
+			core, logs := observer.New(zap.WarnLevel)
+			m := machine.New(tt.ota, &fakeDownloader{}, &fakeInstaller{}, store, &fakeSignatureVerifier{}, zap.New(core), testIdentity, "enroll-key", fastCheckIn)
+
+			require.ErrorIs(t, runMachine(t, m, ctx, "1.0.0"), context.Canceled)
+
+			failures := logs.FilterMessage(tt.wantMessage).All()
+			require.NotEmpty(t, failures)
+			fields := failures[0].ContextMap()
+			assert.Equal(t, tt.wantStep, fields["step"])
+			require.Greater(t, len(tt.ota.requestIDs), tt.failedCall)
+			assert.Contains(t, fields["error"], "ota request "+tt.ota.requestIDs[tt.failedCall])
+		})
+	}
+}
+
+// 요청마다 새 요청 ID를 보내 서버 로그에서 요청 하나를 구분할 수 있게 한다.
+func TestMachine_Run_SendsUniqueRequestIDPerCall(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	ota := &fakeOTA{
+		registerResponses: []otaclient.RegisterResponse{{VehicleToken: "tok-1"}, {VehicleToken: "tok-2"}},
+		checkInErrs:       []error{&otaclient.APIError{StatusCode: 401, Code: otaclient.CodeUnauthorized}, nil},
+	}
+	ota.onCheckIn = func(n int) {
+		if n == 1 {
+			cancel()
+		}
+	}
+	store := &fakeStore{load: state.Snapshot{VehicleID: "v1", Status: state.StatusIdle, CurrentVersion: "1.0.0"}}
+	m := machine.New(ota, &fakeDownloader{}, &fakeInstaller{}, store, &fakeSignatureVerifier{}, nil, testIdentity, "enroll-key", fastCheckIn)
+
+	require.ErrorIs(t, runMachine(t, m, ctx, "1.0.0"), context.Canceled)
+
+	// 등록, 401을 받은 체크인, 재등록, 다시 보낸 체크인.
+	require.Len(t, ota.requestIDs, 4)
+	seen := make(map[string]struct{})
+	for _, requestID := range ota.requestIDs {
+		assert.Regexp(t, `^[A-Za-z0-9._-]{1,64}$`, requestID, "서버가 받는 요청 ID 형식이어야 한다")
+		seen[requestID] = struct{}{}
+	}
+	assert.Len(t, seen, len(ota.requestIDs))
 }

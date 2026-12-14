@@ -480,3 +480,30 @@ func TestClient_GetManifest_Errors(t *testing.T) {
 		})
 	}
 }
+
+// 서버가 같은 요청 ID로 로그를 남기도록 ctx에 담은 요청 ID를 헤더로 보낸다.
+func TestClient_SendsRequestID(t *testing.T) {
+	tests := []struct {
+		name          string
+		ctx           context.Context
+		wantRequestID string
+	}{
+		{name: "요청 ID가 있으면 헤더로 보냄", ctx: otaclient.WithRequestID(context.Background(), "req-1"), wantRequestID: "req-1"},
+		{name: "요청 ID가 없으면 헤더를 보내지 않음", ctx: context.Background()},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				assert.Equal(t, tt.wantRequestID, r.Header.Get("X-Request-Id"))
+				writeAPIResponse(t, w, http.StatusOK, "OK", "", otaclient.CheckInResponse{NextCheckInSeconds: 30})
+			}))
+			defer server.Close()
+
+			client := otaclient.New(server.URL, server.Client())
+			_, err := client.CheckIn(tt.ctx, "car-0001", "vehicle-token", otaclient.CheckInRequest{CurrentVersion: "1.0.0"})
+
+			require.NoError(t, err)
+		})
+	}
+}

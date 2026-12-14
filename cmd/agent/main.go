@@ -60,12 +60,14 @@ func runWithVerifier(ctx context.Context, logger *zap.Logger, verifier machine.S
 	ctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	// 컨테이너 로그를 여러 차량 것과 섞어 보거나 서버 로그와 대조할 수 있게
+	// 모든 줄에 서버 로그와 같은 키로 차량 ID를 붙인다.
+	logger = logger.With(zap.String("vehicleId", cfg.VehicleID))
 	m := assemble(cfg, logger, verifier)
 
 	logger.Info("agent starting",
-		zap.String("vehicle_id", cfg.VehicleID),
-		zap.String("initial_version", cfg.InitialVersion),
-		zap.String("ota_server_url", cfg.OTAServerURL),
+		zap.String("initialVersion", cfg.InitialVersion),
+		zap.String("otaServerUrl", cfg.OTAServerURL),
 	)
 
 	if err := m.Run(ctx, cfg.InitialVersion); err != nil {
