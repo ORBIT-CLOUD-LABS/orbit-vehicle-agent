@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
 
 	"github.com/ORBIT-CLOUD-LABS/orbit-vehicle-agent/internal/config"
 	"github.com/ORBIT-CLOUD-LABS/orbit-vehicle-agent/internal/downloader"
@@ -26,7 +27,7 @@ import (
 )
 
 func main() {
-	logger, err := zap.NewProduction()
+	logger, err := newLoggerConfig().Build()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "build logger: %v\n", err)
 		os.Exit(1)
@@ -36,6 +37,14 @@ func main() {
 	if err := run(context.Background(), logger); err != nil {
 		logger.Fatal("agent stopped", zap.Error(err))
 	}
+}
+
+// newLoggerConfig는 운영 로거 설정이다. 컨테이너 로그에서 바로 읽을 수 있게
+// 시간(ts)을 epoch 초 대신 ISO8601로 남긴다. 시간대는 TZ 환경 변수를 따른다.
+func newLoggerConfig() zap.Config {
+	cfg := zap.NewProductionConfig()
+	cfg.EncoderConfig.EncodeTime = zapcore.ISO8601TimeEncoder
+	return cfg
 }
 
 // run은 설정을 읽고 에이전트를 조립한 뒤, ctx가 취소될 때까지 상태 머신을
