@@ -90,7 +90,24 @@ func New(dataDir string, httpClient *http.Client) *Downloader {
 // 반환한다. 재시작 후 복구하는 호출자가 Download가 이미 다 받아 둔 펌웨어를
 // 다시 받지 않고 찾을 때 쓴다.
 func (d *Downloader) Path(campaignID int64) string {
-	return filepath.Join(d.dataDir, "downloads", strconv.FormatInt(campaignID, 10)+".bin")
+	return filepath.Join(d.downloadsDir(), strconv.FormatInt(campaignID, 10)+".bin")
+}
+
+// Clear는 DataDir/downloads 아래에 받아 둔 펌웨어와 남은 임시 파일을 모두
+// 지운다. 설치가 끝나 다운로드 파일이 더 필요 없을 때 호출한다. 디렉터리가
+// 없으면 아무것도 하지 않는다. 다음 Download는 디렉터리를 다시 만든다.
+func (d *Downloader) Clear(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := os.RemoveAll(d.downloadsDir()); err != nil {
+		return fmt.Errorf("remove downloads dir: %w", err)
+	}
+	return nil
+}
+
+func (d *Downloader) downloadsDir() string {
+	return filepath.Join(d.dataDir, "downloads")
 }
 
 // Download는 downloadURL을 받아 파일 전체를 메모리에 올리지 않고

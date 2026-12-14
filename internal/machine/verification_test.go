@@ -63,6 +63,7 @@ func TestMachine_Run_InstallingRevalidatesFirmware(t *testing.T) {
 			require.ErrorIs(t, runMachine(t, m, ctx, "1.0.0"), context.Canceled)
 
 			assert.Empty(t, dl.calls)
+			assert.Equal(t, 1, dl.clearCalls, "INSTALLING에서 시작하면 재검증 전에 지우지 않고, 결과를 저장한 뒤 한 번만 지워야 한다")
 			assert.Empty(t, ota.manifestCalls)
 			require.Len(t, ota.checkInCalls, 1)
 			update := ota.checkInCalls[0].LastUpdate

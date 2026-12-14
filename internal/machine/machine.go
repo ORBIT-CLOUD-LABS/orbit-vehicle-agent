@@ -41,6 +41,7 @@ type Locator interface {
 type Downloader interface {
 	Download(ctx context.Context, campaignID int64, downloadURL string, fileSize int64, expectedSHA256 string) (downloader.Result, error)
 	Path(campaignID int64) string
+	Clear(ctx context.Context) error
 }
 
 // Installer는 상태 머신이 호출하는 installer.Installer의 메서드 집합이다.
@@ -166,9 +167,12 @@ func (m *Machine) Run(ctx context.Context, initialVersion string) error {
 }
 
 // resume은 디스크에서 읽은 상태를 보고, 재시작으로 중단된 업데이트를 이어서
-// 한다.
+// 한다. IDLE이면 IDLE을 저장한 뒤 정리하기 전에 멈춰 남은 다운로드 파일을
+// 지운다.
 func (m *Machine) resume(ctx context.Context) {
 	switch m.snap.Status {
+	case state.StatusIdle:
+		m.clearDownloads(ctx)
 	case state.StatusDownloading:
 		m.performUpdate(ctx, m.snap.PendingUpdate.CampaignID)
 	case state.StatusInstalling:
@@ -370,6 +374,7 @@ func (m *Machine) backToIdle(ctx context.Context) {
 // save는 snap을 저장하고, 성공했을 때만 머신의 현재 스냅샷으로 삼는다.
 // 실패하면 로그를 남기고 현재 스냅샷을 그대로 둔다. 그래서 호출자가 진행하던
 // 전이는 버려지고, 다음 주기에 마지막으로 저장된 상태부터 다시 시도한다.
+// 업데이트가 끝나 IDLE로 돌아가는 저장에 성공하면 다운로드 파일을 지운다.
 func (m *Machine) save(ctx context.Context, snap state.Snapshot) bool {
 	if err := m.store.Save(ctx, snap); err != nil {
 		m.logger.Warn("persist state failed, retrying next cycle", zap.Error(err))
@@ -378,7 +383,21 @@ func (m *Machine) save(ctx context.Context, snap state.Snapshot) bool {
 	prev := m.snap
 	m.snap = snap
 	m.logTransition(prev, snap)
+	if prev.Status != state.StatusIdle && snap.Status == state.StatusIdle {
+		m.clearDownloads(ctx)
+	}
 	return true
+}
+
+// clearDownloads는 다운로드 파일을 지워 차량에 설치된 펌웨어 하나만 남긴다.
+// 다운로드 파일은 INSTALLING에서 재개할 때만 다시 읽으므로, IDLE이 저장된
+// 뒤에는 업데이트의 성공·실패와 관계없이 필요 없다. IDLE을 저장하기 전에
+// 지우면, 저장에 실패해 INSTALLING에서 재개할 때 다시 검증할 파일이 없다.
+// 지우지 못해도 상태에는 영향이 없으므로 로그만 남긴다.
+func (m *Machine) clearDownloads(ctx context.Context) {
+	if err := m.downloader.Clear(ctx); err != nil {
+		m.logger.Warn("remove downloaded firmware failed", zap.Error(err))
+	}
 }
 
 // logTransition은 저장된 상태가 바뀐 지점을 Info 로그 한 줄로 남긴다. 상태
