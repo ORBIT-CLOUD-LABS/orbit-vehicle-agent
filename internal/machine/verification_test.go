@@ -174,9 +174,9 @@ func TestMachine_Run_ChecksVersionBeforeInstall(t *testing.T) {
 						require.Len(t, skips, 1)
 						assert.Equal(t, zap.InfoLevel, skips[0].Level)
 						fields := skips[0].ContextMap()
-						assert.Equal(t, campaignID, fields["campaign_id"])
-						assert.Equal(t, tt.current, fields["current_version"])
-						assert.Equal(t, tt.target, fields["target_version"])
+						assert.Equal(t, campaignID, fields["campaignId"])
+						assert.Equal(t, tt.current, fields["currentVersion"])
+						assert.Equal(t, tt.target, fields["targetVersion"])
 					} else {
 						assert.Empty(t, skips)
 					}
@@ -292,8 +292,8 @@ func TestMachine_Run_SignatureRejectionSurvivesCheckInAndRestart(t *testing.T) {
 						assert.Empty(t, skips)
 					} else {
 						require.Len(t, skips, 1)
-						assert.Equal(t, campaignID, skips[0].ContextMap()["campaign_id"])
-						assert.Equal(t, string(state.FailureSignatureInvalid), skips[0].ContextMap()["failure_reason"])
+						assert.Equal(t, campaignID, skips[0].ContextMap()["campaignId"])
+						assert.Equal(t, string(state.FailureSignatureInvalid), skips[0].ContextMap()["failureReason"])
 					}
 					require.Len(t, ota.checkInCalls, 3)
 					assert.Nil(t, ota.checkInCalls[2].LastUpdate)

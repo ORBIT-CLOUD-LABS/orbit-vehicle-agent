@@ -32,15 +32,24 @@ type fakeOTA struct {
 	manifestCalls     []int64
 	manifestTokens    []string
 	onGetManifest     func(call int)
+
+	// requestIDs는 호출 순서대로 ctx에 담겨 온 요청 ID다.
+	requestIDs []string
 }
 
-func (f *fakeOTA) Register(_ context.Context, _ string, req otaclient.RegisterRequest) (otaclient.RegisterResponse, error) {
+func (f *fakeOTA) recordRequestID(ctx context.Context) {
+	f.requestIDs = append(f.requestIDs, otaclient.RequestID(ctx))
+}
+
+func (f *fakeOTA) Register(ctx context.Context, _ string, req otaclient.RegisterRequest) (otaclient.RegisterResponse, error) {
+	f.recordRequestID(ctx)
 	i := len(f.registerCalls)
 	f.registerCalls = append(f.registerCalls, req)
 	return pick(f.registerResponses, i), pick(f.registerErrs, i)
 }
 
-func (f *fakeOTA) CheckIn(_ context.Context, _, vehicleToken string, req otaclient.CheckInRequest) (otaclient.CheckInResponse, error) {
+func (f *fakeOTA) CheckIn(ctx context.Context, _, vehicleToken string, req otaclient.CheckInRequest) (otaclient.CheckInResponse, error) {
+	f.recordRequestID(ctx)
 	i := len(f.checkInCalls)
 	f.checkInCalls = append(f.checkInCalls, req)
 	f.checkInTokens = append(f.checkInTokens, vehicleToken)
@@ -50,7 +59,8 @@ func (f *fakeOTA) CheckIn(_ context.Context, _, vehicleToken string, req otaclie
 	return pick(f.checkInResponses, i), pick(f.checkInErrs, i)
 }
 
-func (f *fakeOTA) GetManifest(_ context.Context, _ string, campaignID int64, vehicleToken string) (otaclient.Manifest, error) {
+func (f *fakeOTA) GetManifest(ctx context.Context, _ string, campaignID int64, vehicleToken string) (otaclient.Manifest, error) {
+	f.recordRequestID(ctx)
 	i := len(f.manifestCalls)
 	f.manifestCalls = append(f.manifestCalls, campaignID)
 	f.manifestTokens = append(f.manifestTokens, vehicleToken)
