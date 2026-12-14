@@ -42,11 +42,14 @@ type Config struct {
 	CheckInInterval time.Duration
 	DataDir         string
 	InitialVersion  string
-	Location        *location.Coordinates
-	LocationMode    LocationMode
-	WanderRadiusKM  float64
-	RouteSpeedKMH   float64
-	RoamSpeedKMH    float64
+	// InstallDelay는 펌웨어 설치에 걸리게 할 시간이다. 실제 기기가 펌웨어를
+	// 쓰는 시간을 흉내 내며, 0이면 바로 설치한다.
+	InstallDelay   time.Duration
+	Location       *location.Coordinates
+	LocationMode   LocationMode
+	WanderRadiusKM float64
+	RouteSpeedKMH  float64
+	RoamSpeedKMH   float64
 }
 
 // Load는 getenv로 환경 변수를 읽어 검증한 Config를 반환합니다.
@@ -112,6 +115,11 @@ func Load(getenv func(string) string) (Config, error) {
 		return Config{}, err
 	}
 
+	installDelay, err := loadNonNegativeSeconds(getenv, "INSTALL_DELAY_SECONDS")
+	if err != nil {
+		return Config{}, err
+	}
+
 	coordinates, err := loadLocation(getenv)
 	if err != nil {
 		return Config{}, err
@@ -128,6 +136,7 @@ func Load(getenv func(string) string) (Config, error) {
 		CheckInInterval: checkInInterval,
 		DataDir:         dataDir,
 		InitialVersion:  initialVersion,
+		InstallDelay:    installDelay,
 		Location:        coordinates,
 	}
 	if err := cfg.loadLocationMode(getenv); err != nil {
@@ -181,6 +190,22 @@ func loadPositiveFloat(getenv func(string) string, key string, fallback float64)
 		return 0, fmt.Errorf("%s must be finite and positive", key)
 	}
 	return value, nil
+}
+
+// loadNonNegativeSeconds는 key의 값을 0 이상의 정수 초로 읽는다. 값이 없으면 0이다.
+func loadNonNegativeSeconds(getenv func(string) string, key string) (time.Duration, error) {
+	raw := getenv(key)
+	if raw == "" {
+		return 0, nil
+	}
+	seconds, err := strconv.Atoi(raw)
+	if err != nil {
+		return 0, fmt.Errorf("parse %s: %w", key, err)
+	}
+	if seconds < 0 {
+		return 0, fmt.Errorf("%s must not be negative, got %d", key, seconds)
+	}
+	return time.Duration(seconds) * time.Second, nil
 }
 
 func loadLocation(getenv func(string) string) (*location.Coordinates, error) {

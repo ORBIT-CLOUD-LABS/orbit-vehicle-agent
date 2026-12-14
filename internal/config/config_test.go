@@ -155,6 +155,40 @@ func TestLoad_InvalidCheckInInterval(t *testing.T) {
 	}
 }
 
+func TestLoad_InstallDelay(t *testing.T) {
+	tests := []struct {
+		name      string
+		value     string
+		want      time.Duration
+		wantError bool
+	}{
+		{name: "없으면 0", value: "", want: 0},
+		{name: "0", value: "0", want: 0},
+		{name: "양수", value: "30", want: 30 * time.Second},
+		{name: "숫자 아님", value: "abc", wantError: true},
+		{name: "소수", value: "1.5", wantError: true},
+		{name: "음수", value: "-1", wantError: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			env := validEnv()
+			if tt.value != "" {
+				env["INSTALL_DELAY_SECONDS"] = tt.value
+			}
+
+			cfg, err := config.Load(getenvFunc(env))
+
+			if tt.wantError {
+				require.ErrorContains(t, err, "INSTALL_DELAY_SECONDS")
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, cfg.InstallDelay)
+		})
+	}
+}
+
 func TestLoad_Location(t *testing.T) {
 	tests := []struct {
 		name      string
