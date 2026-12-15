@@ -183,7 +183,7 @@ func (m *Machine) Run(ctx context.Context, initialVersion string) error {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-time.After(nextCheckIn):
+		case <-time.After(m.jittered(nextCheckIn)):
 		}
 	}
 }
@@ -207,7 +207,8 @@ func (m *Machine) resume(ctx context.Context) {
 
 // tick은 체크인 한 주기를 실행한다. 현재 버전과 보고할 결과를 보내고, 업데이트
 // 대상이면 다음 tick 전에 업데이트를 수행한다. 업데이트하는 동안에는 따로
-// 체크인을 이어 간다. 다음 tick까지 기다릴 시간을 반환한다.
+// 체크인을 이어 간다. 다음 tick까지 기다릴 기준 시간을 반환하고, Run이 여기에
+// jitter를 섞어 기다린다.
 //
 // tick은 업데이트 밖에서 체크인하므로 진행 상태는 늘 IDLE로 보낸다. 일시적
 // 실패로 DOWNLOADING이 저장된 채 멈췄어도 지금 업데이트하는 것은 아니다.

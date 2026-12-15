@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strconv"
 	"sync"
+	"time"
 
 	"github.com/ORBIT-CLOUD-LABS/orbit-vehicle-agent/internal/downloader"
 	"github.com/ORBIT-CLOUD-LABS/orbit-vehicle-agent/internal/firmwaresignature"
@@ -33,7 +34,9 @@ type fakeOTA struct {
 	checkInErrs    []error
 	checkInCalls   []otaclient.CheckInRequest
 	checkInTokens  []string
-	onCheckIn      func(call int)
+	// checkInTimes는 체크인을 받은 시각이다. 체크인 사이 간격을 검증할 때 쓴다.
+	checkInTimes []time.Time
+	onCheckIn    func(call int)
 
 	manifestResponses []otaclient.Manifest
 	manifestErrs      []error
@@ -64,6 +67,7 @@ func (f *fakeOTA) CheckIn(ctx context.Context, _, vehicleToken string, req otacl
 	i := len(f.checkInCalls)
 	f.checkInCalls = append(f.checkInCalls, req)
 	f.checkInTokens = append(f.checkInTokens, vehicleToken)
+	f.checkInTimes = append(f.checkInTimes, time.Now())
 	resp, err := pick(f.checkInResponses, i), pick(f.checkInErrs, i)
 	if f.respondCheckIn != nil {
 		resp = f.respondCheckIn(req)
