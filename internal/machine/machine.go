@@ -82,6 +82,9 @@ type Machine struct {
 
 	checkInInterval time.Duration
 	locator         Locator
+	// skipCheckInsDuringUpdate는 업데이트 중 체크인을 끈다. 체크인 순서를 정해
+	// 두고 검증하는 테스트만 쓴다 (export_test.go).
+	skipCheckInsDuringUpdate bool
 
 	// tokenMu는 vehicleToken을 보호한다. 업데이트 중 체크인과 업데이트가 서로
 	// 다른 goroutine에서 토큰을 읽고 401이면 다시 등록한다.
@@ -173,24 +176,27 @@ func (m *Machine) Run(ctx context.Context, initialVersion string) error {
 }
 
 // resume은 디스크에서 읽은 상태를 보고, 재시작으로 중단된 업데이트를 이어서
-// 한다. IDLE이면 IDLE을 저장한 뒤 정리하기 전에 멈춰 남은 다운로드 파일을
-// 지운다.
+// 한다. 이어서 하는 동안에는 체크인 주기(checkInInterval)마다 체크인한다.
+// IDLE이면 IDLE을 저장한 뒤 정리하기 전에 멈춰 남은 다운로드 파일을 지운다.
 func (m *Machine) resume(ctx context.Context) {
 	switch m.snap.Status {
 	case state.StatusIdle:
 		m.clearDownloads(ctx)
 	case state.StatusDownloading:
-		m.performUpdate(ctx, m.snap.PendingUpdate.CampaignID)
+		campaignID := m.snap.PendingUpdate.CampaignID
+		m.withCheckInsDuringUpdate(ctx, m.checkInInterval, func(ctx context.Context) {
+			m.performUpdate(ctx, campaignID)
+		})
 	case state.StatusInstalling:
-		m.resumeInstall(ctx)
+		m.withCheckInsDuringUpdate(ctx, m.checkInInterval, m.resumeInstall)
 	}
 }
 
 // tick은 체크인 한 주기를 실행한다. 현재 버전과 보고할 결과를 보내고, 업데이트
-// 대상이면 다음 체크인 전에 업데이트를 수행한다. 다음 tick까지 기다릴 시간을
-// 반환한다.
+// 대상이면 다음 tick 전에 업데이트를 수행한다. 업데이트하는 동안에는 따로
+// 체크인을 이어 간다. 다음 tick까지 기다릴 시간을 반환한다.
 func (m *Machine) tick(ctx context.Context) time.Duration {
-	resp, requestID, err := m.checkIn(ctx)
+	resp, requestID, err := m.checkIn(ctx, m.snap.CurrentVersion, m.snap.LastUpdate)
 	if err != nil {
 		m.logger.Warn("check-in failed, retrying next cycle", stepCheckIn.field(), zap.Error(err))
 		return m.checkInInterval
@@ -208,10 +214,18 @@ func (m *Machine) tick(ctx context.Context) time.Duration {
 		}
 	}
 
+	next := m.nextCheckIn(resp)
 	if resp.UpdateTarget {
-		m.performUpdate(ctx, resp.CampaignID)
+		m.withCheckInsDuringUpdate(ctx, next, func(ctx context.Context) {
+			m.performUpdate(ctx, resp.CampaignID)
+		})
 	}
+	return next
+}
 
+// nextCheckIn은 체크인 응답에서 다음 체크인까지 기다릴 시간을 정한다. 서버가
+// 쓸 수 있는 nextCheckInSeconds를 주지 않으면 checkInInterval을 쓴다.
+func (m *Machine) nextCheckIn(resp otaclient.CheckInResponse) time.Duration {
 	if resp.NextCheckInSeconds <= 0 {
 		return m.checkInInterval
 	}
@@ -577,11 +591,13 @@ func (m *Machine) callWithReregister(ctx context.Context, currentVersion string,
 	return requestID, err
 }
 
-// checkIn은 체크인하고, 응답과 함께 그 요청의 요청 ID를 반환한다.
-func (m *Machine) checkIn(ctx context.Context) (otaclient.CheckInResponse, string, error) {
+// checkIn은 currentVersion과 lastUpdate, 지금 위치로 체크인하고, 응답과 함께
+// 그 요청의 요청 ID를 반환한다. m.snap을 읽지 않으므로 업데이트 중 체크인
+// goroutine에서도 부를 수 있다.
+func (m *Machine) checkIn(ctx context.Context, currentVersion string, lastUpdate *state.LastUpdate) (otaclient.CheckInResponse, string, error) {
 	req := otaclient.CheckInRequest{
-		CurrentVersion: m.snap.CurrentVersion,
-		LastUpdate:     toAPILastUpdate(m.snap.LastUpdate),
+		CurrentVersion: currentVersion,
+		LastUpdate:     toAPILastUpdate(lastUpdate),
 	}
 	if m.locator != nil {
 		if coordinates, ok := m.locator.Locate(time.Now()); ok {
@@ -593,7 +609,7 @@ func (m *Machine) checkIn(ctx context.Context) (otaclient.CheckInResponse, strin
 	}
 
 	var resp otaclient.CheckInResponse
-	requestID, err := m.callWithReregister(ctx, m.snap.CurrentVersion, func(ctx context.Context, token string) error {
+	requestID, err := m.callWithReregister(ctx, currentVersion, func(ctx context.Context, token string) error {
 		var innerErr error
 		resp, innerErr = m.ota.CheckIn(ctx, m.identity.VehicleID, token, req)
 		return innerErr

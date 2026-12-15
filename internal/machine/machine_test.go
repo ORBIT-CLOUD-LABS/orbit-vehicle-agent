@@ -28,9 +28,17 @@ var testIdentity = machine.VehicleIdentity{
 	Factory:   "ulsan-1",
 }
 
-// fastCheckIn은 nextCheckInSeconds가 0인 응답으로 체크인을 연달아 일으키는
-// 테스트가 기본 간격을 기다리지 않게 한다.
-var fastCheckIn = machine.WithCheckInInterval(time.Millisecond)
+// checkInEveryMillisecond는 nextCheckInSeconds가 0인 응답으로 체크인을 연달아
+// 일으키는 테스트가 기본 간격을 기다리지 않게 한다.
+var checkInEveryMillisecond = machine.WithCheckInInterval(time.Millisecond)
+
+// fastCheckIn은 checkInEveryMillisecond에 더해 업데이트 중 체크인을 끈다.
+// 체크인 순서를 정해 두고 검증하는 테스트가 쓴다. 업데이트 중 체크인은
+// heartbeat_test.go가 따로 검증한다.
+func fastCheckIn(m *machine.Machine) {
+	checkInEveryMillisecond(m)
+	machine.WithoutCheckInsDuringUpdate()(m)
+}
 
 // runMachine은 m.Run을 goroutine에서 실행하고 반환될 때까지 기다린다. 넉넉한
 // 시간 안에 끝나지 않으면 테스트를 실패시킨다. 테스트는 검증할 상황이 일어난
