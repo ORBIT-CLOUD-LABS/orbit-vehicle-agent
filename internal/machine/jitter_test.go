@@ -20,6 +20,14 @@ func TestJitter_StaysWithinTwentyPercent(t *testing.T) {
 	assert.Equal(t, 12*time.Second, machine.Jitter(d, rand.New(fixedSource(math.MaxUint64))), "가장 긴 대기는 d×1.2")
 }
 
+// 이슈 #87: d×1.2가 time.Duration 범위를 넘어도 음수가 되지 않고 가장 긴
+// 대기 시간으로 끝난다. 음수가 되면 기다리지 않고 바로 체크인한다.
+func TestJitter_ClampsOverflowToMaxDuration(t *testing.T) {
+	const d = time.Duration(math.MaxInt64 / 10 * 9)
+
+	assert.Equal(t, time.Duration(math.MaxInt64), machine.Jitter(d, rand.New(fixedSource(math.MaxUint64))))
+}
+
 // 이슈 #87: 평균 주기는 d 그대로 유지하면서 대기 시간을 범위 안에 고르게 흩는다.
 func TestJitter_KeepsMeanAndSpreads(t *testing.T) {
 	const (
@@ -29,7 +37,7 @@ func TestJitter_KeepsMeanAndSpreads(t *testing.T) {
 	rng := rand.New(rand.NewPCG(1, 2))
 
 	var sum time.Duration
-	var below, above int
+	var below int
 	for range samples {
 		got := machine.Jitter(d, rng)
 		require.GreaterOrEqual(t, got, 8*time.Second)
@@ -37,14 +45,11 @@ func TestJitter_KeepsMeanAndSpreads(t *testing.T) {
 		sum += got
 		if got < d {
 			below++
-		} else {
-			above++
 		}
 	}
 
 	assert.InDelta(t, float64(d), float64(sum/samples), float64(d)/100, "평균은 d의 1% 안이어야 한다")
 	assert.InDelta(t, samples/2, below, samples/20, "d보다 짧은 대기와 긴 대기가 반씩 나와야 한다")
-	assert.InDelta(t, samples/2, above, samples/20)
 }
 
 // 이슈 #87: 주입한 생성기가 같으면 같은 대기 시간이 나온다.

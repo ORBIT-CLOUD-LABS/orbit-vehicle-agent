@@ -1,6 +1,7 @@
 package machine
 
 import (
+	"math"
 	"math/rand/v2"
 	"time"
 )
@@ -25,10 +26,15 @@ func WithRandSource(src rand.Source) Option {
 }
 
 // jitter는 d를 [d×(1-checkInJitter), d×(1+checkInJitter)] 안에서 균등하게 고른
-// 값으로 바꾼다. 평균은 d와 같다.
+// 값으로 바꾼다. 평균은 d와 같다. 범위를 넘으면 음수 대신 가장 긴
+// time.Duration을 반환한다.
 func jitter(d time.Duration, rng *rand.Rand) time.Duration {
 	factor := 1 - checkInJitter + 2*checkInJitter*rng.Float64()
-	return time.Duration(float64(d) * factor)
+	jittered := float64(d) * factor
+	if jittered >= math.MaxInt64 {
+		return math.MaxInt64
+	}
+	return time.Duration(jittered)
 }
 
 // jittered는 m.rng로 d에 jitter를 적용한다. 메인 루프와 업데이트 중 체크인
