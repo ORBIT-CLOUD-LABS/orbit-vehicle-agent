@@ -21,13 +21,30 @@ import (
 	"github.com/ORBIT-CLOUD-LABS/orbit-vehicle-agent/internal/state"
 )
 
-// waitForCheckIns는 체크인이 atLeast번 오갈 때까지 업데이트를 붙잡아 두는
-// 콜백을 만든다. 정해진 시간 안에 오지 않으면 테스트를 실패시킨다.
-func waitForCheckIns(t *testing.T, ota *fakeOTA, atLeast int) func() {
+// waitUntil은 cond가 참이 될 때까지 다운로드나 설치를 붙잡아 두는 콜백을
+// 만든다. 정해진 시간 안에 참이 되지 않으면 테스트를 실패시킨다.
+func waitUntil(t *testing.T, cond func() bool, msgAndArgs ...any) func() {
 	return func() {
-		assert.Eventually(t, func() bool { return ota.checkInCount() >= atLeast },
-			2*time.Second, time.Millisecond, "check-ins during update: want at least %d", atLeast)
+		assert.Eventually(t, cond, 2*time.Second, time.Millisecond, msgAndArgs...)
 	}
+}
+
+// waitForCheckIns는 체크인이 atLeast번 오갈 때까지 기다리는 콜백을 만든다.
+func waitForCheckIns(t *testing.T, ota *fakeOTA, atLeast int) func() {
+	return waitUntil(t, func() bool { return ota.checkInCount() >= atLeast },
+		"check-ins during update: want at least %d", atLeast)
+}
+
+// waitForCheckInStatus는 status를 담은 체크인이 올 때까지 기다리는 콜백을 만든다.
+func waitForCheckInStatus(t *testing.T, ota *fakeOTA, status string) func() {
+	return waitUntil(t, func() bool {
+		for i := range ota.checkInCount() {
+			if ota.checkInAt(i).Status == status {
+				return true
+			}
+		}
+		return false
+	}, "check-in with status %s", status)
 }
 
 // 이슈 #82: 다운로드·설치 중에도 체크인한다. 업데이트 전 버전만 보내고
@@ -122,10 +139,98 @@ func TestMachine_Run_ChecksInWhileResumingInstall(t *testing.T) {
 	for i, call := range calls[:2] {
 		assert.Equal(t, "1.0.0", call.CurrentVersion, "설치 중 체크인 %d", i)
 		assert.Nil(t, call.LastUpdate, "설치 중 체크인 %d", i)
+		assert.Equal(t, "INSTALLING", call.Status, "설치 중 체크인 %d", i)
+		assert.Equal(t, int64(1), call.CampaignID, "설치 중 체크인 %d", i)
 	}
 	last := calls[len(calls)-1]
 	require.NotNil(t, last.LastUpdate)
 	assert.Equal(t, "SUCCEEDED", last.LastUpdate.Result)
+	assert.Equal(t, "IDLE", last.Status)
+	assert.Zero(t, last.CampaignID)
+}
+
+// 이슈 #84: 체크인마다 마지막으로 저장한 업데이트 진행 상태를 보낸다. 메인
+// 체크인은 IDLE을, 다운로드·설치 중 체크인은 그때의 상태와 캠페인을 보낸다.
+func TestMachine_Run_ReportsUpdateProgressInCheckIns(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	ota := &fakeOTA{
+		registerResponses: []otaclient.RegisterResponse{{VehicleToken: "tok-1"}},
+		respondCheckIn:    targetUntilUpdated,
+		manifestResponses: []otaclient.Manifest{{CampaignID: 1, TargetVersion: "1.1.0", FileSize: 10, SHA256: "abc", DownloadURL: "https://cdn.example/cmp-1"}},
+	}
+	ota.onCheckIn = func(i int) {
+		if ota.checkInAt(i).LastUpdate != nil {
+			cancel()
+		}
+	}
+
+	dl := &fakeDownloader{
+		results:    []downloader.Result{{Path: "/data/downloads/1.bin", Size: 10}},
+		onDownload: waitForCheckInStatus(t, ota, "DOWNLOADING"),
+	}
+	inst := &fakeInstaller{
+		results:   []installer.Result{{Path: "/data/firmware/current.bin"}},
+		onInstall: waitForCheckInStatus(t, ota, "INSTALLING"),
+	}
+	store := &fakeStore{load: state.Snapshot{VehicleID: "v1", Status: state.StatusIdle, CurrentVersion: "1.0.0"}}
+	m := machine.New(ota, dl, inst, store, &fakeSignatureVerifier{}, zap.NewNop(), testIdentity, "enroll-key", checkInEveryMillisecond)
+
+	err := runMachine(t, m, ctx, "1.0.0")
+	require.ErrorIs(t, err, context.Canceled)
+
+	calls := ota.checkInCalls
+	assert.Equal(t, "IDLE", calls[0].Status, "업데이트 전 메인 체크인")
+	assert.Zero(t, calls[0].CampaignID, "업데이트 전 메인 체크인")
+	for i, call := range calls {
+		switch call.Status {
+		case "DOWNLOADING", "INSTALLING":
+			assert.Equal(t, int64(1), call.CampaignID, "체크인 %d (%s)", i, call.Status)
+		case "IDLE":
+			assert.Zero(t, call.CampaignID, "체크인 %d", i)
+		default:
+			assert.Fail(t, "알 수 없는 상태", "체크인 %d: %q", i, call.Status)
+		}
+	}
+	last := calls[len(calls)-1]
+	require.NotNil(t, last.LastUpdate, "업데이트가 끝난 뒤 메인 체크인이 결과를 보고해야 한다")
+	assert.Equal(t, "IDLE", last.Status)
+}
+
+// 이슈 #84: 일시적 실패로 DOWNLOADING이 저장된 채 업데이트가 멈춰도, 업데이트
+// 밖의 메인 체크인은 IDLE을 보낸다. 서버가 더 이상 대상이라고 응답하지 않으면
+// 다시 업데이트하지 않으므로, 저장된 상태를 보내면 다운로드 중이 아닌 차량이
+// 계속 DOWNLOADING으로 보인다.
+func TestMachine_Run_MainCheckInReportsIdleAfterStalledUpdate(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	ota := &fakeOTA{
+		registerResponses: []otaclient.RegisterResponse{{VehicleToken: "tok-1"}},
+		manifestErrs:      []error{&otaclient.APIError{StatusCode: 500, Code: "INTERNAL_ERROR"}},
+	}
+	ota.onCheckIn = func(i int) {
+		if i == 1 {
+			cancel()
+		}
+	}
+	store := &fakeStore{load: state.Snapshot{
+		VehicleID:      "v1",
+		Status:         state.StatusDownloading,
+		CurrentVersion: "1.0.0",
+		PendingUpdate:  &state.PendingUpdate{CampaignID: 1, TargetVersion: "1.1.0"},
+	}}
+	m := machine.New(ota, &fakeDownloader{}, &fakeInstaller{}, store, &fakeSignatureVerifier{}, zap.NewNop(), testIdentity, "enroll-key", fastCheckIn)
+
+	err := runMachine(t, m, ctx, "1.0.0")
+	require.ErrorIs(t, err, context.Canceled)
+
+	require.Equal(t, []int64{1}, ota.manifestCalls, "재개한 업데이트가 매니페스트 조회에서 멈춰야 한다")
+	for i, call := range ota.checkInCalls {
+		assert.Equal(t, "IDLE", call.Status, "메인 체크인 %d", i)
+		assert.Zero(t, call.CampaignID, "메인 체크인 %d", i)
+	}
 }
 
 // 이슈 #82: 업데이트 중 체크인과 업데이트가 같은 토큰으로 401을 받으면 먼저 온
