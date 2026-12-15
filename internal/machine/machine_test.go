@@ -710,10 +710,10 @@ func TestMachine_Run_WithCheckInInterval_OverridesDefaultInterval(t *testing.T) 
 
 // jitterTestInterval은 jitter 적용을 검증하는 테스트의 체크인 간격이다.
 // longestJitteredWait은 생성기를 fixedSource(math.MaxUint64)로 고정했을 때의
-// 대기 시간(×1.2)이다. jitter 없이 기다리면 체크인 사이 간격이 이보다 짧다.
+// 대기 시간이다. jitter 없이 기다리면 체크인 사이 간격이 이보다 짧다.
 const (
 	jitterTestInterval  = 50 * time.Millisecond
-	longestJitteredWait = 60 * time.Millisecond
+	longestJitteredWait = jitterTestInterval * 6 / 5
 )
 
 // assertCheckInGapsAtLeast는 times의 연이은 체크인 사이 간격이 모두 atLeast
