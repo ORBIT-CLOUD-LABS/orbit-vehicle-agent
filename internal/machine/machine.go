@@ -91,6 +91,12 @@ type Machine struct {
 	tokenMu      sync.Mutex
 	vehicleToken string
 
+	// progressMu는 progress를 보호한다. 업데이트 goroutine이 상태를 저장할 때
+	// 바꾸고, 업데이트 중 체크인 goroutine이 체크인마다 읽는다.
+	progressMu sync.Mutex
+	progress   updateProgress
+
+	// snap은 마지막으로 저장한 상태다. 바꿀 때는 setSnap을 쓴다.
 	snap                 state.Snapshot
 	loggedSignatureSkips map[int64]struct{}
 }
@@ -151,7 +157,7 @@ func (m *Machine) Run(ctx context.Context, initialVersion string) error {
 	if err != nil {
 		return fmt.Errorf("load state: %w", err)
 	}
-	m.snap = snap
+	m.setSnap(snap)
 	m.loggedSignatureSkips = make(map[int64]struct{})
 
 	if err := m.register(ctx, m.snap.CurrentVersion); err != nil {
@@ -195,8 +201,11 @@ func (m *Machine) resume(ctx context.Context) {
 // tick은 체크인 한 주기를 실행한다. 현재 버전과 보고할 결과를 보내고, 업데이트
 // 대상이면 다음 tick 전에 업데이트를 수행한다. 업데이트하는 동안에는 따로
 // 체크인을 이어 간다. 다음 tick까지 기다릴 시간을 반환한다.
+//
+// tick은 업데이트 밖에서 체크인하므로 진행 상태는 늘 IDLE로 보낸다. 일시적
+// 실패로 DOWNLOADING이 저장된 채 멈췄어도 지금 업데이트하는 것은 아니다.
 func (m *Machine) tick(ctx context.Context) time.Duration {
-	resp, requestID, err := m.checkIn(ctx, m.snap.CurrentVersion, m.snap.LastUpdate)
+	resp, requestID, err := m.checkIn(ctx, m.snap.CurrentVersion, m.snap.LastUpdate, updateProgress{status: state.StatusIdle})
 	if err != nil {
 		m.logger.Warn("check-in failed, retrying next cycle", stepCheckIn.field(), zap.Error(err))
 		return m.checkInInterval
@@ -434,12 +443,27 @@ func (m *Machine) save(ctx context.Context, snap state.Snapshot) bool {
 		return false
 	}
 	prev := m.snap
-	m.snap = snap
+	m.setSnap(snap)
 	m.logTransition(prev, snap)
 	if prev.Status != state.StatusIdle && snap.Status == state.StatusIdle {
 		m.clearDownloads(ctx)
 	}
 	return true
+}
+
+// setSnap은 snap을 머신의 현재 스냅샷으로 삼고, 업데이트 중 체크인 goroutine이
+// 읽을 진행 상태도 함께 바꾼다. m.snap을 쓰므로 Run을 도는 goroutine에서만
+// 부른다.
+func (m *Machine) setSnap(snap state.Snapshot) {
+	m.snap = snap
+
+	progress := updateProgress{status: snap.Status}
+	if snap.Status != state.StatusIdle && snap.PendingUpdate != nil {
+		progress.campaignID = snap.PendingUpdate.CampaignID
+	}
+	m.progressMu.Lock()
+	m.progress = progress
+	m.progressMu.Unlock()
 }
 
 // clearDownloads는 다운로드 파일을 지워 차량에 설치된 펌웨어 하나만 남긴다.
@@ -588,13 +612,15 @@ func (m *Machine) callWithReregister(ctx context.Context, currentVersion string,
 	return requestID, err
 }
 
-// checkIn은 currentVersion과 lastUpdate, 지금 위치로 체크인하고, 응답과 함께
-// 그 요청의 요청 ID를 반환한다. m.snap을 읽지 않으므로 업데이트 중 체크인
-// goroutine에서도 부를 수 있다.
-func (m *Machine) checkIn(ctx context.Context, currentVersion string, lastUpdate *state.LastUpdate) (otaclient.CheckInResponse, string, error) {
+// checkIn은 currentVersion과 lastUpdate, progress와 지금 위치로 체크인하고,
+// 응답과 함께 그 요청의 요청 ID를 반환한다. m.snap을 읽지 않으므로 업데이트 중
+// 체크인 goroutine에서도 부를 수 있다.
+func (m *Machine) checkIn(ctx context.Context, currentVersion string, lastUpdate *state.LastUpdate, progress updateProgress) (otaclient.CheckInResponse, string, error) {
 	req := otaclient.CheckInRequest{
 		CurrentVersion: currentVersion,
 		LastUpdate:     toAPILastUpdate(lastUpdate),
+		Status:         string(progress.status),
+		CampaignID:     progress.campaignID,
 	}
 	if m.locator != nil {
 		if coordinates, ok := m.locator.Locate(time.Now()); ok {

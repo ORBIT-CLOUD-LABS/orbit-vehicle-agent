@@ -128,6 +128,7 @@ type fakeDownloader struct {
 	clearErr   error
 	clearCalls int
 	onClear    func()
+	onDownload func()
 }
 
 func (f *fakeDownloader) Clear(context.Context) error {
@@ -141,6 +142,9 @@ func (f *fakeDownloader) Clear(context.Context) error {
 func (f *fakeDownloader) Download(_ context.Context, campaignID int64, _ string, _ int64, _ string) (downloader.Result, error) {
 	i := len(f.calls)
 	f.calls = append(f.calls, campaignID)
+	if f.onDownload != nil {
+		f.onDownload()
+	}
 	return pick(f.results, i), pick(f.errs, i)
 }
 
