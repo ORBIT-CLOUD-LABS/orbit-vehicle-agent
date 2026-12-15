@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"sync"
 	"time"
 
 	"go.uber.org/zap"
@@ -81,8 +82,15 @@ type Machine struct {
 
 	checkInInterval time.Duration
 	locator         Locator
+	// skipCheckInsDuringUpdate는 업데이트 중 체크인을 끈다. 체크인 순서를 정해
+	// 두고 검증하는 테스트만 쓴다 (export_test.go).
+	skipCheckInsDuringUpdate bool
 
-	vehicleToken         string
+	// tokenMu는 vehicleToken을 보호한다. 업데이트 중 체크인과 업데이트가 서로
+	// 다른 goroutine에서 토큰을 읽고 401이면 다시 등록한다.
+	tokenMu      sync.Mutex
+	vehicleToken string
+
 	snap                 state.Snapshot
 	loggedSignatureSkips map[int64]struct{}
 }
@@ -146,7 +154,7 @@ func (m *Machine) Run(ctx context.Context, initialVersion string) error {
 	m.snap = snap
 	m.loggedSignatureSkips = make(map[int64]struct{})
 
-	if err := m.register(ctx); err != nil {
+	if err := m.register(ctx, m.snap.CurrentVersion); err != nil {
 		return fmt.Errorf("register vehicle: %w", err)
 	}
 
@@ -168,24 +176,27 @@ func (m *Machine) Run(ctx context.Context, initialVersion string) error {
 }
 
 // resume은 디스크에서 읽은 상태를 보고, 재시작으로 중단된 업데이트를 이어서
-// 한다. IDLE이면 IDLE을 저장한 뒤 정리하기 전에 멈춰 남은 다운로드 파일을
-// 지운다.
+// 한다. 이어서 하는 동안에는 체크인 주기(checkInInterval)마다 체크인한다.
+// IDLE이면 IDLE을 저장한 뒤 정리하기 전에 멈춰 남은 다운로드 파일을 지운다.
 func (m *Machine) resume(ctx context.Context) {
 	switch m.snap.Status {
 	case state.StatusIdle:
 		m.clearDownloads(ctx)
 	case state.StatusDownloading:
-		m.performUpdate(ctx, m.snap.PendingUpdate.CampaignID)
+		campaignID := m.snap.PendingUpdate.CampaignID
+		m.withCheckInsDuringUpdate(ctx, m.checkInInterval, func(ctx context.Context) {
+			m.performUpdate(ctx, campaignID)
+		})
 	case state.StatusInstalling:
-		m.resumeInstall(ctx)
+		m.withCheckInsDuringUpdate(ctx, m.checkInInterval, m.resumeInstall)
 	}
 }
 
 // tick은 체크인 한 주기를 실행한다. 현재 버전과 보고할 결과를 보내고, 업데이트
-// 대상이면 다음 체크인 전에 업데이트를 수행한다. 다음 tick까지 기다릴 시간을
-// 반환한다.
+// 대상이면 다음 tick 전에 업데이트를 수행한다. 업데이트하는 동안에는 따로
+// 체크인을 이어 간다. 다음 tick까지 기다릴 시간을 반환한다.
 func (m *Machine) tick(ctx context.Context) time.Duration {
-	resp, requestID, err := m.checkIn(ctx)
+	resp, requestID, err := m.checkIn(ctx, m.snap.CurrentVersion, m.snap.LastUpdate)
 	if err != nil {
 		m.logger.Warn("check-in failed, retrying next cycle", stepCheckIn.field(), zap.Error(err))
 		return m.checkInInterval
@@ -203,10 +214,18 @@ func (m *Machine) tick(ctx context.Context) time.Duration {
 		}
 	}
 
+	next := m.nextCheckIn(resp)
 	if resp.UpdateTarget {
-		m.performUpdate(ctx, resp.CampaignID)
+		m.withCheckInsDuringUpdate(ctx, next, func(ctx context.Context) {
+			m.performUpdate(ctx, resp.CampaignID)
+		})
 	}
+	return next
+}
 
+// nextCheckIn은 체크인 응답에서 다음 체크인까지 기다릴 시간을 정한다. 서버가
+// 쓸 수 있는 nextCheckInSeconds를 주지 않으면 checkInInterval을 쓴다.
+func (m *Machine) nextCheckIn(resp otaclient.CheckInResponse) time.Duration {
 	if resp.NextCheckInSeconds <= 0 {
 		return m.checkInInterval
 	}
@@ -495,8 +514,28 @@ func callWithRequestID(ctx context.Context, call func(context.Context) error) (s
 	return requestID, nil
 }
 
-// register는 차량을 등록하고 받은 토큰을 메모리에 둔다.
-func (m *Machine) register(ctx context.Context) error {
+// register는 currentVersion으로 차량을 등록하고 받은 토큰을 메모리에 둔다.
+func (m *Machine) register(ctx context.Context, currentVersion string) error {
+	m.tokenMu.Lock()
+	defer m.tokenMu.Unlock()
+	return m.registerLocked(ctx, currentVersion)
+}
+
+// reregister는 staleToken이 아직 현재 토큰일 때만 다시 등록한다. 업데이트 중
+// 체크인과 업데이트가 같은 토큰으로 동시에 401을 받으면, 먼저 온 쪽만 등록하고
+// 나중 쪽은 그 사이 받은 새 토큰을 쓴다.
+func (m *Machine) reregister(ctx context.Context, staleToken, currentVersion string) error {
+	m.tokenMu.Lock()
+	defer m.tokenMu.Unlock()
+	if m.vehicleToken != staleToken {
+		return nil
+	}
+	return m.registerLocked(ctx, currentVersion)
+}
+
+// registerLocked는 tokenMu를 잡은 채로 등록한다. 등록이 끝날 때까지 다른
+// goroutine이 옛 토큰을 읽지 않게 한다.
+func (m *Machine) registerLocked(ctx context.Context, currentVersion string) error {
 	var resp otaclient.RegisterResponse
 	requestID, err := callWithRequestID(ctx, func(ctx context.Context) error {
 		var innerErr error
@@ -506,7 +545,7 @@ func (m *Machine) register(ctx context.Context) error {
 			HWVersion:      m.identity.HWVersion,
 			Region:         m.identity.Region,
 			Factory:        m.identity.Factory,
-			CurrentVersion: m.snap.CurrentVersion,
+			CurrentVersion: currentVersion,
 		})
 		return innerErr
 	})
@@ -516,34 +555,46 @@ func (m *Machine) register(ctx context.Context) error {
 	m.vehicleToken = resp.VehicleToken
 	m.logger.Info("vehicle registered",
 		stepRegister.field(),
-		zap.String("currentVersion", m.snap.CurrentVersion),
+		zap.String("currentVersion", currentVersion),
 		zap.String("requestId", requestID),
 	)
 	return nil
 }
 
-// callWithReregister는 call을 호출하고, CodeUnauthorized로 실패하면 다시
-// 등록해 새 토큰을 받은 뒤 한 번 더 호출한다 (flow.md ③: "재시작하거나
-// 체크인에서 401을 받으면 다시 등록한다"). call마다 새 요청 ID를 쓰고,
-// 마지막 call의 요청 ID를 반환한다.
-func (m *Machine) callWithReregister(ctx context.Context, call func(context.Context) error) (string, error) {
-	requestID, err := callWithRequestID(ctx, call)
+// token은 지금 쓸 차량 토큰을 반환한다.
+func (m *Machine) token() string {
+	m.tokenMu.Lock()
+	defer m.tokenMu.Unlock()
+	return m.vehicleToken
+}
+
+// callWithReregister는 현재 토큰으로 call을 호출하고, CodeUnauthorized로
+// 실패하면 currentVersion으로 다시 등록해 새 토큰으로 한 번 더 호출한다
+// (flow.md ③: "재시작하거나 체크인에서 401을 받으면 다시 등록한다"). call마다
+// 새 요청 ID를 쓰고, 마지막 call의 요청 ID를 반환한다.
+func (m *Machine) callWithReregister(ctx context.Context, currentVersion string, call func(ctx context.Context, token string) error) (string, error) {
+	token := m.token()
+	attempt := func(ctx context.Context) error { return call(ctx, token) }
+	requestID, err := callWithRequestID(ctx, attempt)
 
 	var apiErr *otaclient.APIError
 	if errors.As(err, &apiErr) && apiErr.Code == otaclient.CodeUnauthorized {
-		if regErr := m.register(ctx); regErr != nil {
+		if regErr := m.reregister(ctx, token, currentVersion); regErr != nil {
 			return "", fmt.Errorf("re-register after unauthorized: %w", regErr)
 		}
-		requestID, err = callWithRequestID(ctx, call)
+		token = m.token()
+		requestID, err = callWithRequestID(ctx, attempt)
 	}
 	return requestID, err
 }
 
-// checkIn은 체크인하고, 응답과 함께 그 요청의 요청 ID를 반환한다.
-func (m *Machine) checkIn(ctx context.Context) (otaclient.CheckInResponse, string, error) {
+// checkIn은 currentVersion과 lastUpdate, 지금 위치로 체크인하고, 응답과 함께
+// 그 요청의 요청 ID를 반환한다. m.snap을 읽지 않으므로 업데이트 중 체크인
+// goroutine에서도 부를 수 있다.
+func (m *Machine) checkIn(ctx context.Context, currentVersion string, lastUpdate *state.LastUpdate) (otaclient.CheckInResponse, string, error) {
 	req := otaclient.CheckInRequest{
-		CurrentVersion: m.snap.CurrentVersion,
-		LastUpdate:     toAPILastUpdate(m.snap.LastUpdate),
+		CurrentVersion: currentVersion,
+		LastUpdate:     toAPILastUpdate(lastUpdate),
 	}
 	if m.locator != nil {
 		if coordinates, ok := m.locator.Locate(time.Now()); ok {
@@ -555,9 +606,9 @@ func (m *Machine) checkIn(ctx context.Context) (otaclient.CheckInResponse, strin
 	}
 
 	var resp otaclient.CheckInResponse
-	requestID, err := m.callWithReregister(ctx, func(ctx context.Context) error {
+	requestID, err := m.callWithReregister(ctx, currentVersion, func(ctx context.Context, token string) error {
 		var innerErr error
-		resp, innerErr = m.ota.CheckIn(ctx, m.identity.VehicleID, m.vehicleToken, req)
+		resp, innerErr = m.ota.CheckIn(ctx, m.identity.VehicleID, token, req)
 		return innerErr
 	})
 	return resp, requestID, err
@@ -566,9 +617,9 @@ func (m *Machine) checkIn(ctx context.Context) (otaclient.CheckInResponse, strin
 // getManifest는 매니페스트를 받고, 응답과 함께 그 요청의 요청 ID를 반환한다.
 func (m *Machine) getManifest(ctx context.Context, campaignID int64) (otaclient.Manifest, string, error) {
 	var resp otaclient.Manifest
-	requestID, err := m.callWithReregister(ctx, func(ctx context.Context) error {
+	requestID, err := m.callWithReregister(ctx, m.snap.CurrentVersion, func(ctx context.Context, token string) error {
 		var innerErr error
-		resp, innerErr = m.ota.GetManifest(ctx, m.identity.VehicleID, campaignID, m.vehicleToken)
+		resp, innerErr = m.ota.GetManifest(ctx, m.identity.VehicleID, campaignID, token)
 		return innerErr
 	})
 	return resp, requestID, err
