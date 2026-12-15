@@ -574,9 +574,8 @@ func (m *Machine) token() string {
 // 새 요청 ID를 쓰고, 마지막 call의 요청 ID를 반환한다.
 func (m *Machine) callWithReregister(ctx context.Context, currentVersion string, call func(ctx context.Context, token string) error) (string, error) {
 	token := m.token()
-	requestID, err := callWithRequestID(ctx, func(ctx context.Context) error {
-		return call(ctx, token)
-	})
+	attempt := func(ctx context.Context) error { return call(ctx, token) }
+	requestID, err := callWithRequestID(ctx, attempt)
 
 	var apiErr *otaclient.APIError
 	if errors.As(err, &apiErr) && apiErr.Code == otaclient.CodeUnauthorized {
@@ -584,9 +583,7 @@ func (m *Machine) callWithReregister(ctx context.Context, currentVersion string,
 			return "", fmt.Errorf("re-register after unauthorized: %w", regErr)
 		}
 		token = m.token()
-		requestID, err = callWithRequestID(ctx, func(ctx context.Context) error {
-			return call(ctx, token)
-		})
+		requestID, err = callWithRequestID(ctx, attempt)
 	}
 	return requestID, err
 }

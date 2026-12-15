@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -24,14 +25,8 @@ import (
 // 콜백을 만든다. 정해진 시간 안에 오지 않으면 테스트를 실패시킨다.
 func waitForCheckIns(t *testing.T, ota *fakeOTA, atLeast int) func() {
 	return func() {
-		deadline := time.Now().Add(2 * time.Second)
-		for ota.checkInCount() < atLeast {
-			if time.Now().After(deadline) {
-				t.Errorf("check-ins during update: got %d, want at least %d", ota.checkInCount(), atLeast)
-				return
-			}
-			time.Sleep(time.Millisecond)
-		}
+		assert.Eventually(t, func() bool { return ota.checkInCount() >= atLeast },
+			2*time.Second, time.Millisecond, "check-ins during update: want at least %d", atLeast)
 	}
 }
 
@@ -75,13 +70,9 @@ func TestMachine_Run_ChecksInDuringUpdate(t *testing.T) {
 	assert.Equal(t, []int64{1}, dl.calls)
 
 	calls := ota.checkInCalls
-	firstUpdated := -1
-	for i, call := range calls {
-		if call.CurrentVersion == "1.1.0" {
-			firstUpdated = i
-			break
-		}
-	}
+	firstUpdated := slices.IndexFunc(calls, func(call otaclient.CheckInRequest) bool {
+		return call.CurrentVersion == "1.1.0"
+	})
 	require.GreaterOrEqual(t, firstUpdated, checkInsBeforeInstallEnds)
 
 	assert.Nil(t, calls[0].LastUpdate)
