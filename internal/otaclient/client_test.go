@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -236,6 +237,41 @@ func TestClient_CheckIn_Location(t *testing.T) {
 			_, err := client.CheckIn(context.Background(), "car-0001", "vehicle-token", otaclient.CheckInRequest{
 				CurrentVersion: "1.0.0",
 				Location:       tt.location,
+			})
+
+			require.NoError(t, err)
+		})
+	}
+}
+
+func TestClient_CheckIn_UpdateProgress(t *testing.T) {
+	tests := []struct {
+		name       string
+		status     string
+		campaignID int64
+		wantJSON   string
+	}{
+		{name: "대기 중이면 캠페인을 보내지 않음", status: "IDLE", wantJSON: `{"currentVersion":"1.0.0","lastUpdate":null,"status":"IDLE"}`},
+		{name: "다운로드 중", status: "DOWNLOADING", campaignID: 7, wantJSON: `{"currentVersion":"1.0.0","lastUpdate":null,"status":"DOWNLOADING","campaignId":7}`},
+		{name: "설치 중", status: "INSTALLING", campaignID: 7, wantJSON: `{"currentVersion":"1.0.0","lastUpdate":null,"status":"INSTALLING","campaignId":7}`},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, err := io.ReadAll(r.Body)
+				if assert.NoError(t, err) {
+					assert.JSONEq(t, tt.wantJSON, string(body))
+				}
+				writeAPIResponse(t, w, http.StatusOK, "OK", "요청에 성공했습니다.", otaclient.CheckInResponse{NextCheckInSeconds: 30})
+			}))
+			defer server.Close()
+
+			client := otaclient.New(server.URL, server.Client())
+			_, err := client.CheckIn(context.Background(), "car-0001", "vehicle-token", otaclient.CheckInRequest{
+				CurrentVersion: "1.0.0",
+				Status:         tt.status,
+				CampaignID:     tt.campaignID,
 			})
 
 			require.NoError(t, err)

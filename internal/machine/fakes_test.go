@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strconv"
+	"sync"
 
 	"github.com/ORBIT-CLOUD-LABS/orbit-vehicle-agent/internal/downloader"
 	"github.com/ORBIT-CLOUD-LABS/orbit-vehicle-agent/internal/firmwaresignature"
@@ -15,17 +16,24 @@ import (
 // fakeOTA는 machine.OTAClient의 손으로 만든 테스트 대역이다. 메서드마다 미리
 // 정한 결과를 순서대로 쓰고, 다 쓰면 마지막 결과를 반복한다.
 // onCheckIn/onGetManifest로 호출에 반응할 수 있다(예: 검증할 상황이 일어난 뒤
-// 구동 중인 context를 취소).
+// 구동 중인 context를 취소). 업데이트 중 체크인 goroutine과 업데이트가 함께
+// 부르므로 기록은 mu로 보호하고, 콜백은 mu 밖에서 부른다. 테스트는 Run이
+// 반환된 뒤에 필드를 읽는다.
 type fakeOTA struct {
+	mu sync.Mutex
+
 	registerResponses []otaclient.RegisterResponse
 	registerErrs      []error
 	registerCalls     []otaclient.RegisterRequest
 
 	checkInResponses []otaclient.CheckInResponse
-	checkInErrs      []error
-	checkInCalls     []otaclient.CheckInRequest
-	checkInTokens    []string
-	onCheckIn        func(call int)
+	// respondCheckIn이 있으면 checkInResponses 대신 요청을 보고 응답을 정한다.
+	// 업데이트 중 체크인이 몇 번 끼어들지 모르는 테스트가 index 대신 쓴다.
+	respondCheckIn func(req otaclient.CheckInRequest) otaclient.CheckInResponse
+	checkInErrs    []error
+	checkInCalls   []otaclient.CheckInRequest
+	checkInTokens  []string
+	onCheckIn      func(call int)
 
 	manifestResponses []otaclient.Manifest
 	manifestErrs      []error
@@ -42,6 +50,8 @@ func (f *fakeOTA) recordRequestID(ctx context.Context) {
 }
 
 func (f *fakeOTA) Register(ctx context.Context, _ string, req otaclient.RegisterRequest) (otaclient.RegisterResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.recordRequestID(ctx)
 	i := len(f.registerCalls)
 	f.registerCalls = append(f.registerCalls, req)
@@ -49,25 +59,50 @@ func (f *fakeOTA) Register(ctx context.Context, _ string, req otaclient.Register
 }
 
 func (f *fakeOTA) CheckIn(ctx context.Context, _, vehicleToken string, req otaclient.CheckInRequest) (otaclient.CheckInResponse, error) {
+	f.mu.Lock()
 	f.recordRequestID(ctx)
 	i := len(f.checkInCalls)
 	f.checkInCalls = append(f.checkInCalls, req)
 	f.checkInTokens = append(f.checkInTokens, vehicleToken)
+	resp, err := pick(f.checkInResponses, i), pick(f.checkInErrs, i)
+	if f.respondCheckIn != nil {
+		resp = f.respondCheckIn(req)
+	}
+	f.mu.Unlock()
+
 	if f.onCheckIn != nil {
 		f.onCheckIn(i)
 	}
-	return pick(f.checkInResponses, i), pick(f.checkInErrs, i)
+	return resp, err
 }
 
 func (f *fakeOTA) GetManifest(ctx context.Context, _ string, campaignID int64, vehicleToken string) (otaclient.Manifest, error) {
+	f.mu.Lock()
 	f.recordRequestID(ctx)
 	i := len(f.manifestCalls)
 	f.manifestCalls = append(f.manifestCalls, campaignID)
 	f.manifestTokens = append(f.manifestTokens, vehicleToken)
+	resp, err := pick(f.manifestResponses, i), pick(f.manifestErrs, i)
+	f.mu.Unlock()
+
 	if f.onGetManifest != nil {
 		f.onGetManifest(i)
 	}
-	return pick(f.manifestResponses, i), pick(f.manifestErrs, i)
+	return resp, err
+}
+
+// checkInCount는 지금까지 받은 체크인 수를 반환한다. Run이 도는 중에 읽을 때 쓴다.
+func (f *fakeOTA) checkInCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.checkInCalls)
+}
+
+// checkInAt은 i번째 체크인 요청을 반환한다. Run이 도는 중에 읽을 때 쓴다.
+func (f *fakeOTA) checkInAt(i int) otaclient.CheckInRequest {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.checkInCalls[i]
 }
 
 // pick은 items[i]를 반환한다. i가 범위를 넘으면 마지막 항목을, items가 비어
@@ -93,6 +128,7 @@ type fakeDownloader struct {
 	clearErr   error
 	clearCalls int
 	onClear    func()
+	onDownload func()
 }
 
 func (f *fakeDownloader) Clear(context.Context) error {
@@ -106,6 +142,9 @@ func (f *fakeDownloader) Clear(context.Context) error {
 func (f *fakeDownloader) Download(_ context.Context, campaignID int64, _ string, _ int64, _ string) (downloader.Result, error) {
 	i := len(f.calls)
 	f.calls = append(f.calls, campaignID)
+	if f.onDownload != nil {
+		f.onDownload()
+	}
 	return pick(f.results, i), pick(f.errs, i)
 }
 
