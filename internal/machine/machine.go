@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"sync"
 	"time"
 
 	"go.uber.org/zap"
@@ -82,7 +83,11 @@ type Machine struct {
 	checkInInterval time.Duration
 	locator         Locator
 
-	vehicleToken         string
+	// tokenMu는 vehicleToken을 보호한다. 업데이트 중 체크인과 업데이트가 서로
+	// 다른 goroutine에서 토큰을 읽고 401이면 다시 등록한다.
+	tokenMu      sync.Mutex
+	vehicleToken string
+
 	snap                 state.Snapshot
 	loggedSignatureSkips map[int64]struct{}
 }
@@ -146,7 +151,7 @@ func (m *Machine) Run(ctx context.Context, initialVersion string) error {
 	m.snap = snap
 	m.loggedSignatureSkips = make(map[int64]struct{})
 
-	if err := m.register(ctx); err != nil {
+	if err := m.register(ctx, m.snap.CurrentVersion); err != nil {
 		return fmt.Errorf("register vehicle: %w", err)
 	}
 
@@ -495,8 +500,28 @@ func callWithRequestID(ctx context.Context, call func(context.Context) error) (s
 	return requestID, nil
 }
 
-// register는 차량을 등록하고 받은 토큰을 메모리에 둔다.
-func (m *Machine) register(ctx context.Context) error {
+// register는 currentVersion으로 차량을 등록하고 받은 토큰을 메모리에 둔다.
+func (m *Machine) register(ctx context.Context, currentVersion string) error {
+	m.tokenMu.Lock()
+	defer m.tokenMu.Unlock()
+	return m.registerLocked(ctx, currentVersion)
+}
+
+// reregister는 staleToken이 아직 현재 토큰일 때만 다시 등록한다. 업데이트 중
+// 체크인과 업데이트가 같은 토큰으로 동시에 401을 받으면, 먼저 온 쪽만 등록하고
+// 나중 쪽은 그 사이 받은 새 토큰을 쓴다.
+func (m *Machine) reregister(ctx context.Context, staleToken, currentVersion string) error {
+	m.tokenMu.Lock()
+	defer m.tokenMu.Unlock()
+	if m.vehicleToken != staleToken {
+		return nil
+	}
+	return m.registerLocked(ctx, currentVersion)
+}
+
+// registerLocked는 tokenMu를 잡은 채로 등록한다. 등록이 끝날 때까지 다른
+// goroutine이 옛 토큰을 읽지 않게 한다.
+func (m *Machine) registerLocked(ctx context.Context, currentVersion string) error {
 	var resp otaclient.RegisterResponse
 	requestID, err := callWithRequestID(ctx, func(ctx context.Context) error {
 		var innerErr error
@@ -506,7 +531,7 @@ func (m *Machine) register(ctx context.Context) error {
 			HWVersion:      m.identity.HWVersion,
 			Region:         m.identity.Region,
 			Factory:        m.identity.Factory,
-			CurrentVersion: m.snap.CurrentVersion,
+			CurrentVersion: currentVersion,
 		})
 		return innerErr
 	})
@@ -516,25 +541,38 @@ func (m *Machine) register(ctx context.Context) error {
 	m.vehicleToken = resp.VehicleToken
 	m.logger.Info("vehicle registered",
 		stepRegister.field(),
-		zap.String("currentVersion", m.snap.CurrentVersion),
+		zap.String("currentVersion", currentVersion),
 		zap.String("requestId", requestID),
 	)
 	return nil
 }
 
-// callWithReregister는 call을 호출하고, CodeUnauthorized로 실패하면 다시
-// 등록해 새 토큰을 받은 뒤 한 번 더 호출한다 (flow.md ③: "재시작하거나
-// 체크인에서 401을 받으면 다시 등록한다"). call마다 새 요청 ID를 쓰고,
-// 마지막 call의 요청 ID를 반환한다.
-func (m *Machine) callWithReregister(ctx context.Context, call func(context.Context) error) (string, error) {
-	requestID, err := callWithRequestID(ctx, call)
+// token은 지금 쓸 차량 토큰을 반환한다.
+func (m *Machine) token() string {
+	m.tokenMu.Lock()
+	defer m.tokenMu.Unlock()
+	return m.vehicleToken
+}
+
+// callWithReregister는 현재 토큰으로 call을 호출하고, CodeUnauthorized로
+// 실패하면 currentVersion으로 다시 등록해 새 토큰으로 한 번 더 호출한다
+// (flow.md ③: "재시작하거나 체크인에서 401을 받으면 다시 등록한다"). call마다
+// 새 요청 ID를 쓰고, 마지막 call의 요청 ID를 반환한다.
+func (m *Machine) callWithReregister(ctx context.Context, currentVersion string, call func(ctx context.Context, token string) error) (string, error) {
+	token := m.token()
+	requestID, err := callWithRequestID(ctx, func(ctx context.Context) error {
+		return call(ctx, token)
+	})
 
 	var apiErr *otaclient.APIError
 	if errors.As(err, &apiErr) && apiErr.Code == otaclient.CodeUnauthorized {
-		if regErr := m.register(ctx); regErr != nil {
+		if regErr := m.reregister(ctx, token, currentVersion); regErr != nil {
 			return "", fmt.Errorf("re-register after unauthorized: %w", regErr)
 		}
-		requestID, err = callWithRequestID(ctx, call)
+		token = m.token()
+		requestID, err = callWithRequestID(ctx, func(ctx context.Context) error {
+			return call(ctx, token)
+		})
 	}
 	return requestID, err
 }
@@ -555,9 +593,9 @@ func (m *Machine) checkIn(ctx context.Context) (otaclient.CheckInResponse, strin
 	}
 
 	var resp otaclient.CheckInResponse
-	requestID, err := m.callWithReregister(ctx, func(ctx context.Context) error {
+	requestID, err := m.callWithReregister(ctx, m.snap.CurrentVersion, func(ctx context.Context, token string) error {
 		var innerErr error
-		resp, innerErr = m.ota.CheckIn(ctx, m.identity.VehicleID, m.vehicleToken, req)
+		resp, innerErr = m.ota.CheckIn(ctx, m.identity.VehicleID, token, req)
 		return innerErr
 	})
 	return resp, requestID, err
@@ -566,9 +604,9 @@ func (m *Machine) checkIn(ctx context.Context) (otaclient.CheckInResponse, strin
 // getManifest는 매니페스트를 받고, 응답과 함께 그 요청의 요청 ID를 반환한다.
 func (m *Machine) getManifest(ctx context.Context, campaignID int64) (otaclient.Manifest, string, error) {
 	var resp otaclient.Manifest
-	requestID, err := m.callWithReregister(ctx, func(ctx context.Context) error {
+	requestID, err := m.callWithReregister(ctx, m.snap.CurrentVersion, func(ctx context.Context, token string) error {
 		var innerErr error
-		resp, innerErr = m.ota.GetManifest(ctx, m.identity.VehicleID, campaignID, m.vehicleToken)
+		resp, innerErr = m.ota.GetManifest(ctx, m.identity.VehicleID, campaignID, token)
 		return innerErr
 	})
 	return resp, requestID, err
