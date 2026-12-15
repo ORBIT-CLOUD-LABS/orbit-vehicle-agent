@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	mathrand "math/rand/v2"
 	"sync"
 	"time"
 
@@ -96,6 +97,11 @@ type Machine struct {
 	progressMu sync.Mutex
 	progress   updateProgress
 
+	// rngMu는 rng를 보호한다. 메인 루프와 업데이트 중 체크인 goroutine이 다음
+	// 체크인까지 기다릴 시간을 정할 때 함께 쓴다.
+	rngMu sync.Mutex
+	rng   *mathrand.Rand
+
 	// snap은 마지막으로 저장한 상태다. 바꿀 때는 setSnap을 쓴다.
 	snap                 state.Snapshot
 	loggedSignatureSkips map[int64]struct{}
@@ -136,6 +142,7 @@ func New(ota OTAClient, dl Downloader, inst Installer, store StateStore, verifie
 		identity:        identity,
 		enrollmentKey:   enrollmentKey,
 		checkInInterval: defaultCheckInInterval,
+		rng:             newRand(),
 	}
 	for _, opt := range opts {
 		opt(m)
