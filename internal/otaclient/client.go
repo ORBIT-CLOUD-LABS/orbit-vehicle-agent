@@ -103,10 +103,14 @@ type Location struct {
 
 // CheckInRequest는 주기적인 체크인 요청 본문입니다(VEHICLE-REQ-001, UPDATE-REQ-001).
 // Location과 LastUpdate는 각각 보고할 위치와 업데이트 결과가 없으면 nil입니다.
+// Status는 업데이트 진행 상태(IDLE, DOWNLOADING, INSTALLING)이고, CampaignID는
+// 받거나 설치하는 중인 캠페인입니다. 둘 다 0 값이면 보내지 않으며, 업데이트 중이 아니면 CampaignID는 0입니다.
 type CheckInRequest struct {
 	CurrentVersion string      `json:"currentVersion"`
 	Location       *Location   `json:"location,omitempty"`
 	LastUpdate     *LastUpdate `json:"lastUpdate"`
+	Status         string      `json:"status,omitempty"`
+	CampaignID     int64       `json:"campaignId,omitempty"`
 }
 
 // CheckInResponse는 차량이 업데이트 대상인지, 언제 다시 체크인해야 하는지 알려줍니다.
