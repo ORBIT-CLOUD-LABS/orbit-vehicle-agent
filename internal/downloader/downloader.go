@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // ErrManifestExpired는 CDN이 서명된 다운로드 URL을 거부했을 때 반환된다
@@ -21,6 +22,11 @@ import (
 // 호출자는 매니페스트를 새로 받아 다운로드를 다시 시도해야 한다. 다운로드
 // 실패로 보지 않는다.
 var ErrManifestExpired = errors.New("cdn rejected download url: request a new manifest")
+
+// ErrIdleTimeout은 응답 본문이 WithIdleTimeout으로 정한 시간 동안 1바이트도
+// 오지 않아 다운로드를 끊었을 때 반환된다. 상대가 연결을 닫지 못하고 사라진
+// 경우이므로 호출자는 다른 Edge로 넘어갈 수 있다.
+var ErrIdleTimeout = errors.New("download body idle timeout")
 
 // FailureReason은 다운로드 실패의 종류다. 업데이트 결과를 보고하는 호출자
 // (예: 에이전트 상태 머신)가 자기 실패 사유로 변환해 쓴다. 이 패키지는 그
@@ -73,17 +79,34 @@ type Result struct {
 
 // Downloader는 서명된 CDN URL에서 펌웨어 이미지를 DataDir/downloads로 스트리밍해 받는다.
 type Downloader struct {
-	httpClient *http.Client
-	dataDir    string
+	httpClient  *http.Client
+	dataDir     string
+	idleTimeout time.Duration
+}
+
+// Option은 Downloader의 선택 설정이다.
+type Option func(*Downloader)
+
+// WithIdleTimeout은 응답 본문이 d 동안 1바이트도 오지 않으면 그 요청을 끊게
+// 한다. 데이터가 계속 들어오는 동안에는 다운로드 전체 시간을 제한하지 않는다.
+// 0 이하면 끊지 않는다.
+func WithIdleTimeout(d time.Duration) Option {
+	return func(dl *Downloader) {
+		dl.idleTimeout = d
+	}
 }
 
 // New는 받은 이미지를 dataDir 아래에 저장하는 Downloader를 만든다.
 // httpClient가 nil이면 http.DefaultClient를 쓴다.
-func New(dataDir string, httpClient *http.Client) *Downloader {
+func New(dataDir string, httpClient *http.Client, opts ...Option) *Downloader {
 	if httpClient == nil {
 		httpClient = http.DefaultClient
 	}
-	return &Downloader{httpClient: httpClient, dataDir: dataDir}
+	d := &Downloader{httpClient: httpClient, dataDir: dataDir}
+	for _, opt := range opts {
+		opt(d)
+	}
+	return d
 }
 
 // Path는 campaignID의 다운로드가 완료되면 저장되는(또는 저장될) 로컬 경로를
@@ -118,12 +141,18 @@ func (d *Downloader) downloadsDir() string {
 // 응답은 errors.Is로 ErrManifestExpired도 확인할 수 있다. 다른 HTTP 응답
 // 오류와 연결 오류, 크기 및 해시 불일치는 FailureReason을 담은 *Error로
 // 반환한다. 연결 오류와 타임아웃의 원본 오류는 래핑 체인에 남는다.
+// WithIdleTimeout으로 본문을 끊었으면 errors.Is로 ErrIdleTimeout을 확인할 수 있다.
 func (d *Downloader) Download(ctx context.Context, campaignID int64, downloadURL string, fileSize int64, expectedSHA256 string) (Result, error) {
 	if campaignID <= 0 {
 		return Result{}, fmt.Errorf("campaign id %d: must be positive", campaignID)
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, downloadURL, nil)
+	// 유휴 타임아웃은 이 요청만 끊어야 한다. ctx를 취소하면 호출자가 다운로드
+	// 전체가 중단된 것으로 보기 때문이다.
+	reqCtx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, downloadURL, nil)
 	if err != nil {
 		return Result{}, fmt.Errorf("build download request: %w", err)
 	}
@@ -136,12 +165,6 @@ func (d *Downloader) Download(ctx context.Context, campaignID int64, downloadURL
 
 	switch resp.StatusCode {
 	case http.StatusOK:
-		// fileSize보다 1바이트만 더 읽는다. 크기 초과는 판정하되 초과분을
-		// 전부 디스크에 쓰지 않기 위해서다.
-		resp.Body = struct {
-			io.Reader
-			io.Closer
-		}{io.LimitReader(resp.Body, fileSize+1), resp.Body}
 	case http.StatusForbidden, http.StatusGone:
 		return Result{}, &HTTPError{StatusCode: resp.StatusCode, cause: ErrManifestExpired}
 	default:
@@ -153,11 +176,25 @@ func (d *Downloader) Download(ctx context.Context, campaignID int64, downloadURL
 		return Result{}, fmt.Errorf("create downloads dir: %w", err)
 	}
 
+	// fileSize보다 1바이트만 더 읽는다. 크기 초과는 판정하되 초과분을 전부
+	// 디스크에 쓰지 않기 위해서다.
+	var body io.Reader = io.LimitReader(resp.Body, fileSize+1)
+	if d.idleTimeout > 0 {
+		timer := time.AfterFunc(d.idleTimeout, func() { cancel(ErrIdleTimeout) })
+		defer timer.Stop()
+		body = &idleTimeoutReader{r: body, timer: timer, timeout: d.idleTimeout}
+	}
+
 	tmpPath := path + ".tmp"
 
-	written, actualSHA256, err := writeAndHash(tmpPath, resp.Body)
+	written, actualSHA256, err := writeAndHash(tmpPath, body)
 	if err != nil {
 		os.Remove(tmpPath)
+		// 유휴 타임아웃으로 끊긴 읽기는 context.Canceled로 끝난다. 호출자가
+		// 종료 신호로 오해하지 않도록 원래 에러 대신 ErrIdleTimeout을 담는다.
+		if errors.Is(context.Cause(reqCtx), ErrIdleTimeout) {
+			err = ErrIdleTimeout
+		}
 		return Result{}, &Error{Reason: FailureDownloadFailed, Err: fmt.Errorf("stream download body: %w", err)}
 	}
 
@@ -177,6 +214,22 @@ func (d *Downloader) Download(ctx context.Context, campaignID int64, downloadURL
 	}
 
 	return Result{Path: path, Size: written, SHA256: actualSHA256}, nil
+}
+
+// idleTimeoutReader는 데이터를 읽을 때마다 timer를 timeout으로 다시 시작한다.
+// timer가 끝나면 요청을 취소하므로, 막혀 있던 Read도 에러로 돌아온다.
+type idleTimeoutReader struct {
+	r       io.Reader
+	timer   *time.Timer
+	timeout time.Duration
+}
+
+func (r *idleTimeoutReader) Read(p []byte) (int, error) {
+	n, err := r.r.Read(p)
+	if n > 0 {
+		r.timer.Reset(r.timeout)
+	}
+	return n, err
 }
 
 // writeAndHash는 src를 tmpPath에 새 파일로 스트리밍해 쓰면서 SHA-256
