@@ -9,8 +9,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -36,6 +38,8 @@ type APIError struct {
 	StatusCode int
 	Code       string
 	Message    string
+	RetryAfter time.Duration
+	cause      error
 }
 
 func (e *APIError) Error() string {
@@ -44,6 +48,8 @@ func (e *APIError) Error() string {
 	}
 	return fmt.Sprintf("ota server: %s (http %d): %s", e.Code, e.StatusCode, e.Message)
 }
+
+func (e *APIError) Unwrap() error { return e.cause }
 
 // Client는 OTA 서버의 차량 API를 호출합니다.
 type Client struct {
@@ -205,13 +211,18 @@ func (c *Client) do(ctx context.Context, method, path, bearerToken string, body,
 	}
 	defer resp.Body.Close()
 
+	receivedAt := time.Now()
 	respBody, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBodyBytes+1))
+	if resp.StatusCode >= http.StatusBadRequest {
+		retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"), receivedAt)
+		if err != nil {
+			cause := fmt.Errorf("read response body: %w", err)
+			return &APIError{StatusCode: resp.StatusCode, Message: cause.Error(), RetryAfter: retryAfter, cause: cause}
+		}
+		return parseAPIError(resp.StatusCode, respBody, retryAfter)
+	}
 	if err != nil {
 		return fmt.Errorf("read response body: %w", err)
-	}
-
-	if resp.StatusCode >= http.StatusBadRequest {
-		return parseAPIError(resp.StatusCode, respBody)
 	}
 	if len(respBody) > maxResponseBodyBytes {
 		return fmt.Errorf("ota response body exceeds %d bytes", maxResponseBodyBytes)
@@ -241,12 +252,30 @@ type errorBody struct {
 	Message string `json:"message"`
 }
 
-func parseAPIError(statusCode int, body []byte) error {
+func parseAPIError(statusCode int, body []byte, retryAfter time.Duration) *APIError {
 	var parsed errorBody
 	if len(body) <= maxResponseBodyBytes && json.Unmarshal(body, &parsed) == nil && parsed.Code != "" {
-		return &APIError{StatusCode: statusCode, Code: parsed.Code, Message: truncateErrorMessage(parsed.Message)}
+		return &APIError{StatusCode: statusCode, Code: parsed.Code, Message: truncateErrorMessage(parsed.Message), RetryAfter: retryAfter}
 	}
-	return &APIError{StatusCode: statusCode, Message: truncateErrorMessage(string(body))}
+	return &APIError{StatusCode: statusCode, Message: truncateErrorMessage(string(body)), RetryAfter: retryAfter}
+}
+
+func parseRetryAfter(header string, now time.Time) time.Duration {
+	header = strings.TrimSpace(header)
+	if header == "" {
+		return 0
+	}
+	if strings.Trim(header, "0123456789") == "" {
+		seconds, err := strconv.ParseUint(header, 10, 64)
+		if err != nil || seconds > math.MaxInt64/uint64(time.Second) {
+			return time.Duration(math.MaxInt64)
+		}
+		return time.Duration(seconds) * time.Second
+	}
+	if until, err := http.ParseTime(header); err == nil {
+		return max(0, until.Sub(now))
+	}
+	return 0
 }
 
 func truncateErrorMessage(message string) string {

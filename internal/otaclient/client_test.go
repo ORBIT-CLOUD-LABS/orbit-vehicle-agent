@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -29,6 +30,60 @@ func writeAPIResponse(t *testing.T, w http.ResponseWriter, statusCode int, code,
 		"data":      data,
 		"error":     nil,
 	}))
+}
+
+func TestClient_OTAErrorsCarryRetryAfter(t *testing.T) {
+	tests := []struct {
+		name   string
+		header string
+		min    time.Duration
+		max    time.Duration
+	}{
+		{name: "초 단위", header: "17", min: 17 * time.Second, max: 17 * time.Second},
+		{name: "HTTP 날짜", header: time.Now().UTC().Add(time.Minute).Format(http.TimeFormat), min: 50 * time.Second, max: time.Minute},
+		{name: "지난 HTTP 날짜", header: time.Now().UTC().Add(-time.Minute).Format(http.TimeFormat)},
+		{name: "잘못된 값", header: "10s"},
+		{name: "음수", header: "-10"},
+		{name: "범위를 넘는 값", header: "99999999999999999999999999", min: math.MaxInt64, max: math.MaxInt64},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Retry-After", tt.header)
+				writeAPIResponse(t, w, http.StatusServiceUnavailable, "UNAVAILABLE", "try later", nil)
+			}))
+			defer server.Close()
+			client := otaclient.New(server.URL, server.Client())
+
+			_, checkInErr := client.CheckIn(context.Background(), "car-1", "token", otaclient.CheckInRequest{})
+			_, manifestErr := client.GetManifest(context.Background(), "car-1", 1, "token")
+			for _, err := range []error{checkInErr, manifestErr} {
+				var apiErr *otaclient.APIError
+				require.ErrorAs(t, err, &apiErr)
+				assert.Equal(t, http.StatusServiceUnavailable, apiErr.StatusCode)
+				assert.GreaterOrEqual(t, apiErr.RetryAfter, tt.min)
+				assert.LessOrEqual(t, apiErr.RetryAfter, tt.max)
+			}
+		})
+	}
+}
+
+func TestClient_CheckInKeepsRetryAfterWhenErrorBodyIsInterrupted(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Retry-After", "17")
+		w.Header().Set("Content-Length", "32")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = io.WriteString(w, "partial")
+	}))
+	defer server.Close()
+
+	client := otaclient.New(server.URL, server.Client())
+	_, err := client.CheckIn(context.Background(), "car-1", "token", otaclient.CheckInRequest{})
+	var apiErr *otaclient.APIError
+	require.ErrorAs(t, err, &apiErr)
+	assert.ErrorIs(t, err, io.ErrUnexpectedEOF)
+	assert.Equal(t, http.StatusTooManyRequests, apiErr.StatusCode)
+	assert.Equal(t, 17*time.Second, apiErr.RetryAfter)
 }
 
 // VEHICLE-REQ-002

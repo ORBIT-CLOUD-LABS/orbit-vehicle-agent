@@ -105,7 +105,10 @@ func assemble(cfg config.Config, logger *zap.Logger, verifier machine.SignatureV
 		Factory:   cfg.Factory,
 	}
 
-	opts := []machine.Option{machine.WithCheckInInterval(cfg.CheckInInterval)}
+	opts := []machine.Option{
+		machine.WithCheckInInterval(cfg.CheckInInterval),
+		machine.WithRetryBackoffMax(cfg.RetryBackoffMax),
+	}
 	var locator machine.Locator
 	switch cfg.LocationMode {
 	case config.LocationWander:

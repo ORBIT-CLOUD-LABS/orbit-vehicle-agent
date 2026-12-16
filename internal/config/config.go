@@ -40,6 +40,7 @@ type Config struct {
 	EnrollmentKey   string
 	OTAServerURL    string
 	CheckInInterval time.Duration
+	RetryBackoffMax time.Duration // 0이면 상태 머신 기본값을 쓴다.
 	DataDir         string
 	InitialVersion  string
 	// InstallDelay는 펌웨어 설치에 걸리게 할 시간이다. 실제 기기가 펌웨어를
@@ -104,6 +105,13 @@ func Load(getenv func(string) string) (Config, error) {
 	if err != nil {
 		return Config{}, fmt.Errorf("CHECKIN_INTERVAL %q: %w", checkInIntervalRaw, err)
 	}
+	var retryBackoffMax time.Duration
+	if raw := getenv("OTA_RETRY_BACKOFF_MAX_SECONDS"); raw != "" {
+		retryBackoffMax, err = parsePositiveSeconds(raw)
+		if err != nil {
+			return Config{}, fmt.Errorf("OTA_RETRY_BACKOFF_MAX_SECONDS %q: %w", raw, err)
+		}
+	}
 
 	dataDir, err := requireEnv(getenv, "DATA_DIR")
 	if err != nil {
@@ -137,6 +145,7 @@ func Load(getenv func(string) string) (Config, error) {
 		EnrollmentKey:   enrollmentKey,
 		OTAServerURL:    otaServerURL,
 		CheckInInterval: checkInInterval,
+		RetryBackoffMax: retryBackoffMax,
 		DataDir:         dataDir,
 		InitialVersion:  initialVersion,
 		InstallDelay:    installDelay,
@@ -267,6 +276,9 @@ func parseNonNegativeSeconds(raw string) (time.Duration, error) {
 	}
 	if seconds < 0 {
 		return 0, fmt.Errorf("음수일 수 없습니다., %d", seconds)
+	}
+	if int64(seconds) > math.MaxInt64/int64(time.Second) {
+		return 0, fmt.Errorf("duration exceeds the supported range")
 	}
 	return time.Duration(seconds) * time.Second, nil
 }

@@ -4,8 +4,6 @@ import (
 	"context"
 	"time"
 
-	"go.uber.org/zap"
-
 	"github.com/ORBIT-CLOUD-LABS/orbit-vehicle-agent/internal/state"
 )
 
@@ -58,11 +56,12 @@ func (m *Machine) withCheckInsDuringUpdate(ctx context.Context, firstWait time.D
 // 대상으로 응답하므로 updateTarget은 무시하고 다음 간격만 쓴다. 진행 상태는
 // 업데이트 goroutine이 마지막으로 저장한 상태를 보낸다.
 func (m *Machine) checkInDuringUpdate(ctx context.Context, currentVersion string, wait time.Duration) {
+	wait = m.jittered(wait)
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(m.jittered(wait)):
+		case <-time.After(wait):
 		}
 
 		resp, _, err := m.checkIn(ctx, currentVersion, nil, m.currentProgress())
@@ -70,10 +69,10 @@ func (m *Machine) checkInDuringUpdate(ctx context.Context, currentVersion string
 			if ctx.Err() != nil {
 				return
 			}
-			m.logger.Warn("check-in during update failed, retrying next cycle", stepCheckIn.field(), zap.Error(err))
-			wait = m.checkInInterval
+			wait = m.retryCheckIn("check-in during update failed, retrying next cycle", err)
 			continue
 		}
-		wait = m.nextCheckIn(resp)
+		m.checkInRetry = retryBackoff{}
+		wait = m.jittered(m.nextCheckIn(resp))
 	}
 }
