@@ -4,8 +4,11 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -253,14 +256,18 @@ func TestMachine_Run_DownloadEdgePolicy(t *testing.T) {
 // 매니페스트를 다시 받지 않고 다음 Edge에서 받는다.
 func TestMachine_Run_StalledBodySwitchesEdge(t *testing.T) {
 	const firmware = "firmware-image"
+	const offset = len(firmware) / 2
 	stalled := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = fmt.Fprint(w, firmware[:len(firmware)/2])
+		_, _ = fmt.Fprint(w, firmware[:offset])
 		w.(http.Flusher).Flush()
 		<-r.Context().Done()
 	}))
 	defer stalled.Close()
 	healthy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = fmt.Fprint(w, firmware)
+		assert.Equal(t, fmt.Sprintf("bytes=%d-", offset), r.Header.Get("Range"))
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", offset, len(firmware)-1, len(firmware)))
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = fmt.Fprint(w, firmware[offset:])
 	}))
 	defer healthy.Close()
 
@@ -285,7 +292,8 @@ func TestMachine_Run_StalledBodySwitchesEdge(t *testing.T) {
 	store := &fakeStore{load: state.Snapshot{VehicleID: "v1", Status: state.StatusIdle, CurrentVersion: "1.0.0"}}
 	// 전체 시간 제한이 없는 클라이언트를 써서, 유휴 타임아웃만으로 끊기는지 본다.
 	dl := downloader.New(t.TempDir(), &http.Client{}, downloader.WithIdleTimeout(50*time.Millisecond))
-	m := machine.New(ota, dl, &fakeInstaller{}, store, &fakeSignatureVerifier{}, nil, testIdentity, "enroll-key", fastCheckIn)
+	core, logs := observer.New(zap.InfoLevel)
+	m := machine.New(ota, dl, &fakeInstaller{}, store, &fakeSignatureVerifier{}, zap.New(core), testIdentity, "enroll-key", fastCheckIn)
 
 	require.ErrorIs(t, runMachine(t, m, ctx, "1.0.0"), context.Canceled)
 
@@ -295,6 +303,239 @@ func TestMachine_Run_StalledBodySwitchesEdge(t *testing.T) {
 	require.NotNil(t, update)
 	assert.Equal(t, string(state.ResultSucceeded), update.Result)
 	assert.Equal(t, "edge-1", update.EdgeID)
+	completed := logs.FilterMessage("download completed").All()
+	require.Len(t, completed, 1)
+	assert.Equal(t, int64(offset), completed[0].ContextMap()["resumedFrom"])
+}
+
+func TestMachine_Run_InvalidContentRangeSwitchesEdge(t *testing.T) {
+	const firmware = "firmware-image"
+	const offset = 5
+	dataDir := t.TempDir()
+	var requests []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/interrupted":
+			assert.Empty(t, r.Header.Get("Range"))
+			w.Header().Set("Content-Length", fmt.Sprint(len(firmware)))
+			_, _ = fmt.Fprint(w, firmware[:offset])
+		case "/invalid":
+			assert.Equal(t, "bytes=5-", r.Header.Get("Range"))
+			w.Header().Set("Content-Range", "bytes 6-13/14")
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = fmt.Fprint(w, firmware[offset+1:])
+		case "/healthy":
+			assert.Equal(t, "bytes=5-", r.Header.Get("Range"))
+			partial, err := os.ReadFile(filepath.Join(dataDir, "downloads", "1.bin.tmp"))
+			assert.NoError(t, err)
+			assert.Equal(t, firmware[:offset], string(partial))
+			w.Header().Set("Content-Range", "bytes 5-13/14")
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = fmt.Fprint(w, firmware[offset:])
+		default:
+			t.Errorf("unexpected download path %q", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+	client := &http.Client{
+		Transport: edgeRoundTripper(func(req *http.Request) (*http.Response, error) {
+			requests = append(requests, req.URL.Path)
+			return server.Client().Transport.RoundTrip(req)
+		}),
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ota := &fakeOTA{
+		registerResponses: []otaclient.RegisterResponse{{VehicleToken: "tok-1"}},
+		checkInResponses:  []otaclient.CheckInResponse{{UpdateTarget: true, CampaignID: 1}, {}},
+		manifestResponses: []otaclient.Manifest{{
+			CampaignID: 1, TargetVersion: "1.1.0",
+			FileSize: int64(len(firmware)), SHA256: fmt.Sprintf("%x", sha256.Sum256([]byte(firmware))),
+			DownloadURL: server.URL + "/interrupted",
+			FallbackURLs: []otaclient.FallbackURL{
+				{URL: server.URL + "/invalid", EdgeID: "edge-invalid"},
+				{URL: server.URL + "/healthy", EdgeID: "edge-healthy"},
+			},
+		}},
+		onCheckIn: func(call int) {
+			if call == 1 {
+				cancel()
+			}
+		},
+	}
+	store := &fakeStore{load: state.Snapshot{VehicleID: "v1", Status: state.StatusIdle, CurrentVersion: "1.0.0"}}
+	inst := &fakeInstaller{}
+	m := machine.New(ota, downloader.New(dataDir, client), inst, store, &fakeSignatureVerifier{}, nil, testIdentity, "enroll-key", fastCheckIn)
+
+	require.ErrorIs(t, runMachine(t, m, ctx, "1.0.0"), context.Canceled)
+
+	assert.Equal(t, []string{"/interrupted", "/invalid", "/healthy"}, requests)
+	assert.Len(t, ota.manifestCalls, 1)
+	assert.Len(t, inst.calls, 1)
+	require.Len(t, ota.checkInCalls, 2)
+	update := ota.checkInCalls[1].LastUpdate
+	require.NotNil(t, update)
+	assert.Equal(t, string(state.ResultSucceeded), update.Result)
+	assert.Equal(t, "edge-healthy", update.EdgeID)
+}
+
+func TestMachine_Run_ResumeAfterManifestRefresh(t *testing.T) {
+	const firmware = "firmware-image"
+	const offset = 5
+	tests := []struct {
+		name       string
+		firmware   string
+		status     int
+		wantOffset int
+	}{
+		{name: "같은 해시라면 이어받기", firmware: firmware, status: http.StatusPartialContent, wantOffset: offset},
+		{name: "해시가 바뀌면 처음부터 받기", firmware: "updated-image!", status: http.StatusOK},
+		{name: "다운로드 실패 후 IDLE 복귀 시 정리", firmware: firmware, status: http.StatusNotFound, wantOffset: offset},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dataDir := t.TempDir()
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/old" {
+					assert.Empty(t, r.Header.Get("Range"))
+					w.Header().Set("Content-Length", fmt.Sprint(len(firmware)))
+					_, _ = fmt.Fprint(w, firmware[:offset])
+					return
+				}
+				assert.Equal(t, "/fresh", r.URL.Path)
+				if tt.wantOffset > 0 {
+					assert.Equal(t, "bytes=5-", r.Header.Get("Range"))
+					assert.FileExists(t, filepath.Join(dataDir, "downloads", "1.bin.tmp"))
+				} else {
+					assert.Empty(t, r.Header.Get("Range"))
+				}
+				if tt.status == http.StatusPartialContent {
+					w.Header().Set("Content-Range", "bytes 5-13/14")
+				}
+				w.WriteHeader(tt.status)
+				if tt.status != http.StatusNotFound {
+					_, _ = fmt.Fprint(w, tt.firmware[tt.wantOffset:])
+				}
+			}))
+			defer server.Close()
+
+			old := otaclient.Manifest{
+				CampaignID: 1, TargetVersion: "1.1.0", DownloadURL: server.URL + "/old",
+				FileSize: int64(len(firmware)), SHA256: fmt.Sprintf("%x", sha256.Sum256([]byte(firmware))),
+			}
+			fresh := old
+			fresh.DownloadURL = server.URL + "/fresh"
+			fresh.FileSize = int64(len(tt.firmware))
+			fresh.SHA256 = fmt.Sprintf("%x", sha256.Sum256([]byte(tt.firmware)))
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			ota := &fakeOTA{
+				registerResponses: []otaclient.RegisterResponse{{VehicleToken: "tok-1"}},
+				checkInResponses:  []otaclient.CheckInResponse{{UpdateTarget: true, CampaignID: 1}, {}},
+				manifestResponses: []otaclient.Manifest{old, fresh},
+				onCheckIn: func(call int) {
+					if call == 1 {
+						cancel()
+					}
+				},
+			}
+			dl := downloader.New(dataDir, server.Client())
+			store := &fakeStore{load: state.Snapshot{VehicleID: "v1", Status: state.StatusIdle, CurrentVersion: "1.0.0"}}
+			inst := &fakeInstaller{}
+			core, logs := observer.New(zap.InfoLevel)
+			m := machine.New(ota, dl, inst, store, &fakeSignatureVerifier{}, zap.New(core), testIdentity, "enroll-key", fastCheckIn)
+
+			require.ErrorIs(t, runMachine(t, m, ctx, "1.0.0"), context.Canceled)
+
+			assert.Equal(t, []int64{1, 1}, ota.manifestCalls)
+			final, ok := store.lastSave()
+			require.True(t, ok)
+			assert.Equal(t, state.StatusIdle, final.Status)
+			assert.NoDirExists(t, filepath.Dir(dl.Path(1)))
+			require.Len(t, ota.checkInCalls, 2)
+			update := ota.checkInCalls[1].LastUpdate
+			require.NotNil(t, update)
+			completed := logs.FilterMessage("download completed").All()
+			if tt.status == http.StatusNotFound {
+				assert.Empty(t, completed)
+				assert.Empty(t, inst.calls)
+				assert.Equal(t, string(state.FailureDownloadFailed), update.FailureReason)
+				return
+			}
+			assert.Equal(t, string(state.ResultSucceeded), update.Result)
+			assert.Len(t, inst.calls, 1)
+			require.Len(t, completed, 1)
+			assert.Equal(t, int64(tt.wantOffset), completed[0].ContextMap()["resumedFrom"])
+		})
+	}
+}
+
+func TestMachine_Run_ResumeDownloadOnRestart(t *testing.T) {
+	const firmware = "firmware-image"
+	const offset = 5
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch requests.Add(1) {
+		case 1:
+			assert.Empty(t, r.Header.Get("Range"))
+			w.Header().Set("Content-Length", fmt.Sprint(len(firmware)))
+			_, _ = fmt.Fprint(w, firmware[:offset])
+		case 2:
+			assert.Equal(t, "bytes=5-", r.Header.Get("Range"))
+			w.WriteHeader(http.StatusBadGateway)
+		case 3:
+			assert.Equal(t, "bytes=5-", r.Header.Get("Range"))
+			w.Header().Set("Content-Range", "bytes 5-13/14")
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = fmt.Fprint(w, firmware[offset:])
+		default:
+			t.Error("unexpected download request")
+			w.WriteHeader(http.StatusInternalServerError)
+		}
+	}))
+	defer server.Close()
+
+	dataDir := t.TempDir()
+	store := state.NewStore(dataDir, "v1")
+	manifest := otaclient.Manifest{
+		CampaignID: 1, TargetVersion: "1.1.0", DownloadURL: server.URL,
+		FileSize: int64(len(firmware)), SHA256: fmt.Sprintf("%x", sha256.Sum256([]byte(firmware))),
+	}
+	require.NoError(t, store.Save(context.Background(), state.Snapshot{
+		VehicleID: "v1", Status: state.StatusDownloading, CurrentVersion: "1.0.0",
+		PendingUpdate: &state.PendingUpdate{CampaignID: 1, TargetVersion: "1.1.0"},
+	}))
+	firstDownloader := downloader.New(dataDir, server.Client())
+	_, err := firstDownloader.Download(context.Background(), 1, manifest.DownloadURL, manifest.FileSize, manifest.SHA256)
+	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ota := &fakeOTA{
+		registerResponses: []otaclient.RegisterResponse{{VehicleToken: "tok-1"}},
+		manifestResponses: []otaclient.Manifest{manifest},
+		onCheckIn:         func(int) { cancel() },
+	}
+	inst := &fakeInstaller{}
+	core, logs := observer.New(zap.InfoLevel)
+	dl := downloader.New(dataDir, server.Client())
+	m := machine.New(ota, dl, inst, state.NewStore(dataDir, "v1"), &fakeSignatureVerifier{}, zap.New(core), testIdentity, "enroll-key", fastCheckIn)
+
+	require.ErrorIs(t, runMachine(t, m, ctx, "1.0.0"), context.Canceled)
+
+	assert.Equal(t, int32(3), requests.Load())
+	assert.Equal(t, []int64{1}, ota.manifestCalls)
+	assert.Len(t, inst.calls, 1)
+	assert.NoDirExists(t, filepath.Dir(dl.Path(1)))
+	require.Len(t, ota.checkInCalls, 1)
+	update := ota.checkInCalls[0].LastUpdate
+	require.NotNil(t, update)
+	assert.Equal(t, string(state.ResultSucceeded), update.Result)
+	completed := logs.FilterMessage("download completed").All()
+	require.Len(t, completed, 1)
+	assert.Equal(t, int64(offset), completed[0].ContextMap()["resumedFrom"])
 }
 
 // MANIFEST-REQ-001: 다운로드 중 다시 받은 매니페스트가 일시 중지(409

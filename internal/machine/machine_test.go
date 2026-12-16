@@ -519,8 +519,8 @@ func TestMachine_Run_CDNRejectsURL_RefetchesManifestAndRetriesDownload(t *testin
 	assert.Equal(t, "1.2.0", final.CurrentVersion)
 }
 
-// 재시작 복구: DOWNLOADING 상태였으면 매니페스트를 다시 요청해 처음부터 다운로드한다.
-func TestMachine_Run_RestartRecovery_Downloading_RefetchesManifestAndRestartsDownload(t *testing.T) {
+// 재시작 복구: DOWNLOADING 상태였으면 매니페스트를 다시 요청해 다운로드를 재개한다.
+func TestMachine_Run_RestartRecovery_Downloading_RefetchesManifest(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 

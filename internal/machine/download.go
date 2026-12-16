@@ -87,6 +87,7 @@ func (m *Machine) downloadFromEdges(ctx context.Context, manifest *otaclient.Man
 				zap.Int64("campaignId", manifest.CampaignID),
 				optionalString("edgeId", edge.edgeID),
 				zap.Int64("fileSize", result.Size),
+				zap.Int64("resumedFrom", result.ResumedFrom),
 				zap.Duration("duration", time.Since(start)),
 			)
 		}
@@ -141,7 +142,8 @@ func canSwitchEdge(err error) bool {
 	if errors.As(err, &httpErr) {
 		return httpErr.StatusCode >= http.StatusInternalServerError && httpErr.StatusCode < 600
 	}
-	if errors.Is(err, downloader.ErrIdleTimeout) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+	if errors.Is(err, downloader.ErrInvalidContentRange) || errors.Is(err, downloader.ErrIdleTimeout) ||
+		errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 		return true
 	}
 	var connErr *net.OpError
