@@ -82,7 +82,11 @@ type Machine struct {
 	enrollmentKey string
 
 	checkInInterval time.Duration
-	locator         Locator
+	retryBackoffMax time.Duration
+	// 체크인 재시도 상태는 메인 루프와 업데이트 중 체크인이 번갈아 쓴다.
+	// withCheckInsDuringUpdate가 체크인 goroutine을 기다린 뒤 제어를 돌려준다.
+	checkInRetry retryBackoff
+	locator      Locator
 	// skipCheckInsDuringUpdate는 업데이트 중 체크인을 끈다. 체크인 순서를 정해
 	// 두고 검증하는 테스트만 쓴다 (export_test.go).
 	skipCheckInsDuringUpdate bool
@@ -142,6 +146,7 @@ func New(ota OTAClient, dl Downloader, inst Installer, store StateStore, verifie
 		identity:        identity,
 		enrollmentKey:   enrollmentKey,
 		checkInInterval: defaultCheckInInterval,
+		retryBackoffMax: defaultRetryBackoffMax,
 		rng:             newRand(),
 	}
 	for _, opt := range opts {
@@ -166,6 +171,7 @@ func (m *Machine) Run(ctx context.Context, initialVersion string) error {
 	}
 	m.setSnap(snap)
 	m.loggedSignatureSkips = make(map[int64]struct{})
+	m.checkInRetry = retryBackoff{}
 
 	if err := m.register(ctx, m.snap.CurrentVersion); err != nil {
 		return fmt.Errorf("register vehicle: %w", err)
@@ -173,17 +179,16 @@ func (m *Machine) Run(ctx context.Context, initialVersion string) error {
 
 	m.resume(ctx)
 
-	for {
+	for wait := m.pendingRetryWait(); ; wait = m.tick(ctx) {
+		if wait > 0 {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(wait):
+			}
+		}
 		if err := ctx.Err(); err != nil {
 			return err
-		}
-
-		nextCheckIn := m.tick(ctx)
-
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(m.jittered(nextCheckIn)):
 		}
 	}
 }
@@ -207,17 +212,19 @@ func (m *Machine) resume(ctx context.Context) {
 
 // tick은 체크인 한 주기를 실행한다. 현재 버전과 보고할 결과를 보내고, 업데이트
 // 대상이면 다음 tick 전에 업데이트를 수행한다. 업데이트하는 동안에는 따로
-// 체크인을 이어 간다. 다음 tick까지 기다릴 기준 시간을 반환하고, Run이 여기에
-// jitter를 섞어 기다린다.
+// 체크인을 이어 간다. jitter를 적용한 다음 대기 시간을 반환한다.
 //
 // tick은 업데이트 밖에서 체크인하므로 진행 상태는 늘 IDLE로 보낸다. 일시적
 // 실패로 DOWNLOADING이 저장된 채 멈췄어도 지금 업데이트하는 것은 아니다.
 func (m *Machine) tick(ctx context.Context) time.Duration {
 	resp, requestID, err := m.checkIn(ctx, m.snap.CurrentVersion, m.snap.LastUpdate, updateProgress{status: state.StatusIdle})
 	if err != nil {
-		m.logger.Warn("check-in failed, retrying next cycle", stepCheckIn.field(), zap.Error(err))
-		return m.checkInInterval
+		if ctx.Err() != nil {
+			return 0
+		}
+		return m.retryCheckIn("check-in failed, retrying next cycle", err)
 	}
+	m.checkInRetry = retryBackoff{}
 
 	if reported := m.snap.LastUpdate; reported != nil {
 		cleared := m.snap
@@ -237,7 +244,10 @@ func (m *Machine) tick(ctx context.Context) time.Duration {
 			m.performUpdate(ctx, resp.CampaignID)
 		})
 	}
-	return next
+	if wait := m.pendingRetryWait(); wait > 0 {
+		return wait
+	}
+	return m.jittered(next)
 }
 
 // nextCheckIn은 체크인 응답에서 다음 체크인까지 기다릴 시간을 정한다. 서버가

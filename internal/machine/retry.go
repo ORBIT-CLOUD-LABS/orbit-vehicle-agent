@@ -1,0 +1,92 @@
+package machine
+
+import (
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"time"
+
+	"go.uber.org/zap"
+
+	"github.com/ORBIT-CLOUD-LABS/orbit-vehicle-agent/internal/otaclient"
+)
+
+const defaultRetryBackoffMax = 5 * time.Minute
+
+type retryBackoff struct {
+	failures int
+	next     time.Time
+}
+
+// WithRetryBackoffMax는 OTA 요청 실패 뒤 실제 대기 시간의 상한을 정한다.
+// 0 이하는 기본값(5분)을 사용한다.
+func WithRetryBackoffMax(limit time.Duration) Option {
+	return func(m *Machine) {
+		if limit > 0 {
+			m.retryBackoffMax = limit
+		}
+	}
+}
+
+func (m *Machine) pendingRetryWait() time.Duration {
+	return max(0, time.Until(m.checkInRetry.next))
+}
+
+func (m *Machine) retryCheckIn(message string, err error) time.Duration {
+	if !isRetryableCheckIn(err) {
+		m.checkInRetry = retryBackoff{}
+		m.logger.Warn(message, stepCheckIn.field(), zap.Error(err))
+		return m.jittered(m.checkInInterval)
+	}
+	return m.scheduleRetry(&m.checkInRetry, m.checkInInterval, stepCheckIn, message, err)
+}
+
+func (m *Machine) scheduleRetry(retry *retryBackoff, base time.Duration, at step, message string, err error) time.Duration {
+	retry.failures++
+	wait := m.retryDelay(base, retry.failures)
+	retry.next = time.Now().Add(wait)
+	m.logger.Warn(message, at.field(), zap.Error(err),
+		zap.Int("consecutive_failures", retry.failures), zap.Duration("next_wait", wait),
+	)
+	return wait
+}
+
+func (m *Machine) retryDelay(base time.Duration, failures int) time.Duration {
+	limit := m.retryBackoffMax
+	delay := exponentialWait(base, limit, failures)
+	// 지원 범위 안에서 jitter를 뽑아 상한까지 간 차량의 재시도도 흩는다.
+	low := float64(delay) * (1 - checkInJitter)
+	high := min(float64(limit), float64(delay)*(1+checkInJitter))
+	m.rngMu.Lock()
+	wait := low + (high-low)*m.rng.Float64()
+	m.rngMu.Unlock()
+	if wait >= float64(limit) {
+		return limit
+	}
+	return time.Duration(wait)
+}
+
+func exponentialWait(base, limit time.Duration, failures int) time.Duration {
+	if base <= 0 || failures <= 0 {
+		return 0
+	}
+	wait := min(base, limit)
+	for i := 1; i < failures && wait < limit; i++ {
+		if wait > limit/2 {
+			return limit
+		}
+		wait *= 2
+	}
+	return wait
+}
+
+func isRetryableCheckIn(err error) bool {
+	var apiErr *otaclient.APIError
+	if errors.As(err, &apiErr) {
+		return apiErr.StatusCode == http.StatusTooManyRequests ||
+			(apiErr.StatusCode >= http.StatusInternalServerError && apiErr.StatusCode < 600)
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF)
+}
