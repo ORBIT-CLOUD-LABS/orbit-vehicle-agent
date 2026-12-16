@@ -67,7 +67,10 @@ func (m *Machine) scheduleRetry(retry *retryBackoff, base time.Duration, at step
 }
 
 func (m *Machine) retryDelay(base time.Duration, failures int, retryAfter time.Duration) time.Duration {
-	limit := max(m.retryBackoffMax, base)
+	return m.retryDelayWithin(base, max(m.retryBackoffMax, base), failures, retryAfter)
+}
+
+func (m *Machine) retryDelayWithin(base, limit time.Duration, failures int, retryAfter time.Duration) time.Duration {
 	floor := min(retryAfter, limit)
 	delay := max(exponentialWait(base, limit, failures), floor)
 	// Retry-After보다 일찍 재시도하지 않으면서 같은 값을 받은 차량들도 흩어지도록,
@@ -101,9 +104,12 @@ func exponentialWait(base, limit time.Duration, failures int) time.Duration {
 func isRetryableCheckIn(err error) bool {
 	var apiErr *otaclient.APIError
 	if errors.As(err, &apiErr) {
-		return apiErr.StatusCode == http.StatusTooManyRequests ||
-			(apiErr.StatusCode >= http.StatusInternalServerError && apiErr.StatusCode < 600)
+		return isRetryableOTAStatus(apiErr.StatusCode)
 	}
 	var netErr net.Error
 	return errors.As(err, &netErr) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF)
+}
+
+func isRetryableOTAStatus(status int) bool {
+	return status == http.StatusTooManyRequests || (status >= http.StatusInternalServerError && status < 600)
 }

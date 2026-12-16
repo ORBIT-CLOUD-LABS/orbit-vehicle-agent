@@ -51,6 +51,10 @@ type Config struct {
 	WanderRadiusKM float64
 	RouteSpeedKMH  float64
 	RoamSpeedKMH   float64
+
+	// 시작 등록 재시도 값이 0이면 상태 머신 기본값을 쓴다.
+	RegistrationRetryInitial time.Duration
+	RegistrationRetryMax     time.Duration
 }
 
 // Load는 getenv로 환경 변수를 읽어 검증한 Config를 반환합니다.
@@ -105,12 +109,17 @@ func Load(getenv func(string) string) (Config, error) {
 	if err != nil {
 		return Config{}, fmt.Errorf("CHECKIN_INTERVAL %q: %w", checkInIntervalRaw, err)
 	}
-	var retryBackoffMax time.Duration
-	if raw := getenv("OTA_RETRY_BACKOFF_MAX_SECONDS"); raw != "" {
-		retryBackoffMax, err = parsePositiveSeconds(raw)
-		if err != nil {
-			return Config{}, fmt.Errorf("OTA_RETRY_BACKOFF_MAX_SECONDS %q: %w", raw, err)
-		}
+	retryBackoffMax, err := loadOptionalPositiveSeconds(getenv, "OTA_RETRY_BACKOFF_MAX_SECONDS")
+	if err != nil {
+		return Config{}, err
+	}
+	registrationRetryInitial, err := loadOptionalPositiveSeconds(getenv, "REGISTRATION_RETRY_INITIAL_SECONDS")
+	if err != nil {
+		return Config{}, err
+	}
+	registrationRetryMax, err := loadOptionalPositiveSeconds(getenv, "REGISTRATION_RETRY_MAX_SECONDS")
+	if err != nil {
+		return Config{}, err
 	}
 
 	dataDir, err := requireEnv(getenv, "DATA_DIR")
@@ -150,6 +159,9 @@ func Load(getenv func(string) string) (Config, error) {
 		InitialVersion:  initialVersion,
 		InstallDelay:    installDelay,
 		Location:        coordinates,
+
+		RegistrationRetryInitial: registrationRetryInitial,
+		RegistrationRetryMax:     registrationRetryMax,
 	}
 	if err := cfg.loadLocationMode(getenv); err != nil {
 		return Config{}, err
@@ -267,6 +279,18 @@ func parsePositiveSeconds(raw string) (time.Duration, error) {
 		return 0, fmt.Errorf("양의 정수여야 합니다., 0")
 	}
 	return d, nil
+}
+
+func loadOptionalPositiveSeconds(getenv func(string) string, key string) (time.Duration, error) {
+	raw := getenv(key)
+	if raw == "" {
+		return 0, nil
+	}
+	value, err := parsePositiveSeconds(raw)
+	if err != nil {
+		return 0, fmt.Errorf("%s %q: %w", key, raw, err)
+	}
+	return value, nil
 }
 
 func parseNonNegativeSeconds(raw string) (time.Duration, error) {
