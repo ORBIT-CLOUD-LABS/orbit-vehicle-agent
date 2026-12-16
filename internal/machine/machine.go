@@ -85,8 +85,9 @@ type Machine struct {
 	retryBackoffMax time.Duration
 	// 체크인 재시도 상태는 메인 루프와 업데이트 중 체크인이 번갈아 쓴다.
 	// withCheckInsDuringUpdate가 체크인 goroutine을 기다린 뒤 제어를 돌려준다.
-	checkInRetry retryBackoff
-	locator      Locator
+	checkInRetry  retryBackoff
+	manifestRetry retryBackoff
+	locator       Locator
 	// skipCheckInsDuringUpdate는 업데이트 중 체크인을 끈다. 체크인 순서를 정해
 	// 두고 검증하는 테스트만 쓴다 (export_test.go).
 	skipCheckInsDuringUpdate bool
@@ -172,6 +173,7 @@ func (m *Machine) Run(ctx context.Context, initialVersion string) error {
 	m.setSnap(snap)
 	m.loggedSignatureSkips = make(map[int64]struct{})
 	m.checkInRetry = retryBackoff{}
+	m.manifestRetry = retryBackoff{}
 
 	if err := m.register(ctx, m.snap.CurrentVersion); err != nil {
 		return fmt.Errorf("register vehicle: %w", err)
@@ -203,7 +205,7 @@ func (m *Machine) resume(ctx context.Context) {
 	case state.StatusDownloading:
 		campaignID := m.snap.PendingUpdate.CampaignID
 		m.withCheckInsDuringUpdate(ctx, m.checkInInterval, func(ctx context.Context) {
-			m.performUpdate(ctx, campaignID)
+			m.performUpdate(ctx, campaignID, m.checkInInterval)
 		})
 	case state.StatusInstalling:
 		m.withCheckInsDuringUpdate(ctx, m.checkInInterval, m.resumeInstall)
@@ -222,7 +224,7 @@ func (m *Machine) tick(ctx context.Context) time.Duration {
 		if ctx.Err() != nil {
 			return 0
 		}
-		return m.retryCheckIn("check-in failed, retrying next cycle", err)
+		return max(m.retryCheckIn("check-in failed, retrying next cycle", err), time.Until(m.manifestRetry.next))
 	}
 	m.checkInRetry = retryBackoff{}
 
@@ -241,8 +243,10 @@ func (m *Machine) tick(ctx context.Context) time.Duration {
 	next := m.nextCheckIn(resp)
 	if resp.UpdateTarget {
 		m.withCheckInsDuringUpdate(ctx, next, func(ctx context.Context) {
-			m.performUpdate(ctx, resp.CampaignID)
+			m.performUpdate(ctx, resp.CampaignID, next)
 		})
+	} else {
+		m.manifestRetry = retryBackoff{}
 	}
 	if wait := m.pendingRetryWait(); wait > 0 {
 		return wait
@@ -264,7 +268,7 @@ func (m *Machine) nextCheckIn(resp otaclient.CheckInResponse) time.Duration {
 // (이슈 #12: "상태 전이는 다음 상태를 먼저 저장한 뒤 동작합니다"). 도중의
 // 실패는 결과로 기록하고 IDLE로 돌아간다. 일시적 실패는 상태를 바꾸지 않아
 // 다음 체크인 주기에 처음부터 다시 시도한다.
-func (m *Machine) performUpdate(ctx context.Context, campaignID int64) {
+func (m *Machine) performUpdate(ctx context.Context, campaignID int64, retryBase time.Duration) {
 	if rejection, rejected := m.snap.SignatureRejections[campaignID]; rejected &&
 		(rejection.MissingKeyID == "" || !m.verifier.HasKey(rejection.MissingKeyID)) {
 		if _, logged := m.loggedSignatureSkips[campaignID]; !logged {
@@ -284,7 +288,7 @@ func (m *Machine) performUpdate(ctx context.Context, campaignID int64) {
 		m.backToIdle(ctx)
 		return
 	case manifestError:
-		m.logger.Warn("fetch manifest failed, retrying next cycle", stepManifest.field(), zap.Error(err))
+		m.retryManifest(ctx, retryBase, "fetch manifest failed, retrying next cycle", err)
 		return
 	}
 
@@ -302,7 +306,7 @@ func (m *Machine) performUpdate(ctx context.Context, campaignID int64) {
 			return
 		}
 		if errors.Is(dlErr, errAbortManifestError) {
-			m.logger.Warn("refresh manifest failed, retrying next cycle", stepManifest.field(), zap.Error(dlErr))
+			m.retryManifest(ctx, retryBase, "refresh manifest failed, retrying next cycle", dlErr)
 			return
 		}
 		m.recordFailure(ctx, manifest.CampaignID, result.edgeID, downloadFailureReason(dlErr), dlErr.Error())
@@ -371,6 +375,7 @@ const (
 func (m *Machine) fetchManifest(ctx context.Context, campaignID int64) (otaclient.Manifest, manifestOutcome, error) {
 	manifest, requestID, err := m.getManifest(ctx, campaignID)
 	if err == nil {
+		m.manifestRetry = retryBackoff{}
 		m.logManifest(manifest, requestID)
 		return manifest, manifestOK, nil
 	}
@@ -379,6 +384,7 @@ func (m *Machine) fetchManifest(ctx context.Context, campaignID int64) (otaclien
 	if errors.As(err, &apiErr) {
 		switch apiErr.Code {
 		case otaclient.CodeCampaignNotFound, otaclient.CodeNotUpdateTarget, otaclient.CodeCampaignInactive, otaclient.CodeCampaignPaused:
+			m.manifestRetry = retryBackoff{}
 			return otaclient.Manifest{}, manifestNotTarget, nil
 		}
 	}

@@ -1,6 +1,7 @@
 package machine
 
 import (
+	"context"
 	"errors"
 	"io"
 	"net"
@@ -30,7 +31,7 @@ func WithRetryBackoffMax(limit time.Duration) Option {
 }
 
 func (m *Machine) pendingRetryWait() time.Duration {
-	return max(0, time.Until(m.checkInRetry.next))
+	return max(0, time.Until(m.checkInRetry.next), time.Until(m.manifestRetry.next))
 }
 
 func (m *Machine) retryCheckIn(message string, err error) time.Duration {
@@ -40,6 +41,12 @@ func (m *Machine) retryCheckIn(message string, err error) time.Duration {
 		return m.jittered(m.checkInInterval)
 	}
 	return m.scheduleRetry(&m.checkInRetry, m.checkInInterval, stepCheckIn, message, err)
+}
+
+func (m *Machine) retryManifest(ctx context.Context, base time.Duration, message string, err error) {
+	if ctx.Err() == nil {
+		m.scheduleRetry(&m.manifestRetry, base, stepManifest, message, err)
+	}
 }
 
 func (m *Machine) scheduleRetry(retry *retryBackoff, base time.Duration, at step, message string, err error) time.Duration {

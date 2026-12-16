@@ -48,6 +48,36 @@ func TestMachine_Run_CheckInBackoffAndReset(t *testing.T) {
 	assert.GreaterOrEqual(t, ota.checkInTimes[5].Sub(ota.checkInTimes[4]), 800*time.Millisecond)
 }
 
+func TestMachine_Run_ManifestBackoffAcrossSuccessfulCheckIns(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	unavailable := &otaclient.APIError{StatusCode: http.StatusServiceUnavailable}
+	ota := &fakeOTA{
+		registerResponses: []otaclient.RegisterResponse{{VehicleToken: "tok-1"}},
+		checkInResponses:  []otaclient.CheckInResponse{{UpdateTarget: true, CampaignID: 1}},
+		manifestErrs: []error{
+			unavailable, unavailable, unavailable,
+			&otaclient.APIError{StatusCode: http.StatusConflict, Code: otaclient.CodeNotUpdateTarget},
+			unavailable, unavailable,
+		},
+		onCheckIn: func(call int) {
+			if call == 5 {
+				cancel()
+			}
+		},
+	}
+	store := &fakeStore{load: state.Snapshot{VehicleID: "v1", Status: state.StatusIdle, CurrentVersion: "1.0.0"}}
+	core, logs := observer.New(zap.WarnLevel)
+	m := machine.New(ota, &fakeDownloader{}, &fakeInstaller{}, store, &fakeSignatureVerifier{}, zap.New(core), testIdentity, "enroll-key",
+		fastCheckIn, machine.WithRandSource(fixedSource(0)))
+
+	require.ErrorIs(t, runMachine(t, m, ctx, "1.0.0"), context.Canceled)
+
+	assertRetryLog(t, logs, "fetch manifest failed, retrying next cycle",
+		[]int{1, 2, 3, 1}, []time.Duration{800 * time.Microsecond, 1600 * time.Microsecond, 3200 * time.Microsecond, 800 * time.Microsecond})
+	assert.Empty(t, logs.FilterMessage("check-in failed, retrying next cycle").All())
+}
+
 func TestMachine_Run_CheckInsDuringUpdateBackOff(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -76,6 +106,38 @@ func TestMachine_Run_CheckInsDuringUpdateBackOff(t *testing.T) {
 
 	assertRetryLog(t, logs, "check-in during update failed, retrying next cycle",
 		[]int{1, 2, 3}, []time.Duration{800 * time.Microsecond, 1600 * time.Microsecond, 3200 * time.Microsecond})
+}
+
+func TestMachine_Run_ManifestRefreshBacksOff(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	const expectedWait = 800 * time.Microsecond
+	ota := &fakeOTA{
+		registerResponses: []otaclient.RegisterResponse{{VehicleToken: "tok-1"}},
+		checkInResponses:  []otaclient.CheckInResponse{{UpdateTarget: true, CampaignID: 1}, {}},
+		manifestResponses: []otaclient.Manifest{{
+			CampaignID: 1, TargetVersion: "1.1.0", DownloadURL: "https://cdn.example/firmware",
+			URLExpiresAt: time.Now().Add(-time.Hour),
+		}},
+		manifestErrs: []error{nil, &otaclient.APIError{StatusCode: http.StatusServiceUnavailable}},
+		onCheckIn: func(call int) {
+			if call == 1 {
+				cancel()
+			}
+		},
+	}
+	dl := &fakeDownloader{}
+	store := &fakeStore{load: state.Snapshot{VehicleID: "v1", Status: state.StatusIdle, CurrentVersion: "1.0.0"}}
+	core, logs := observer.New(zap.WarnLevel)
+	m := machine.New(ota, dl, &fakeInstaller{}, store, &fakeSignatureVerifier{}, zap.New(core), testIdentity, "enroll-key",
+		fastCheckIn, machine.WithRandSource(fixedSource(0)))
+
+	require.ErrorIs(t, runMachine(t, m, ctx, "1.0.0"), context.Canceled)
+
+	assertRetryLog(t, logs, "refresh manifest failed, retrying next cycle", []int{1}, []time.Duration{expectedWait})
+	assert.Equal(t, []int64{1, 1}, ota.manifestCalls)
+	assert.Empty(t, dl.calls)
+	assert.GreaterOrEqual(t, ota.checkInTimes[1].Sub(ota.checkInTimes[0]), expectedWait)
 }
 
 func assertRetryLog(t *testing.T, logs *observer.ObservedLogs, message string, counts []int, waits []time.Duration) {
