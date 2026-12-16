@@ -28,6 +28,10 @@ var ErrManifestExpired = errors.New("cdn rejected download url: request a new ma
 // 경우이므로 호출자는 다른 Edge로 넘어갈 수 있다.
 var ErrIdleTimeout = errors.New("download body idle timeout")
 
+// ErrInvalidContentRange는 206 응답의 범위가 요청한 범위와 맞지 않을 때
+// 반환된다. 부분 파일은 유지하므로 다른 Edge에서 이어받을 수 있다.
+var ErrInvalidContentRange = errors.New("invalid content-range")
+
 // FailureReason은 다운로드 실패의 종류다. 업데이트 결과를 보고하는 호출자
 // (예: 에이전트 상태 머신)가 자기 실패 사유로 변환해 쓴다. 이 패키지는 그
 // 사유 정의에 직접 의존하지 않는다.
@@ -195,7 +199,10 @@ func (d *Downloader) Download(ctx context.Context, campaignID int64, downloadURL
 	case http.StatusPartialContent:
 		wantRange := fmt.Sprintf("bytes %d-%d/%d", offset, fileSize-1, fileSize)
 		if value := resp.Header.Get("Content-Range"); offset == 0 || !strings.EqualFold(value, wantRange) {
-			return Result{}, &Error{Reason: FailureDownloadFailed, Err: fmt.Errorf("unexpected content-range %q for offset %d and size %d", value, offset, fileSize)}
+			return Result{}, &Error{
+				Reason: FailureDownloadFailed,
+				Err:    fmt.Errorf("validate content-range %q for offset %d and size %d: %w", value, offset, fileSize, ErrInvalidContentRange),
+			}
 		}
 	case http.StatusForbidden, http.StatusGone:
 		return Result{}, &HTTPError{StatusCode: resp.StatusCode, cause: ErrManifestExpired}

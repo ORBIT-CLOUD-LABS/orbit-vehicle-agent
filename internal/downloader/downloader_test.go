@@ -295,7 +295,7 @@ func TestDownloader_Download_Resume(t *testing.T) {
 			result, err := d.Download(context.Background(), 1, fallback.URL, int64(len(tt.content)), strings.ToUpper(sha256Hex(tt.content)))
 			switch {
 			case tt.wantBadRange:
-				require.ErrorContains(t, err, "content-range")
+				require.ErrorIs(t, err, downloader.ErrInvalidContentRange)
 				partial, err := os.ReadFile(d.Path(1) + ".tmp")
 				require.NoError(t, err)
 				assert.Equal(t, first[:offset], partial)
