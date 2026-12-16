@@ -249,6 +249,54 @@ func TestMachine_Run_DownloadEdgePolicy(t *testing.T) {
 	}
 }
 
+// 첫 Edge가 본문을 보내다 연결을 닫지 않고 멈추면, 유휴 타임아웃으로 끊고
+// 매니페스트를 다시 받지 않고 다음 Edge에서 받는다.
+func TestMachine_Run_StalledBodySwitchesEdge(t *testing.T) {
+	const firmware = "firmware-image"
+	stalled := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = fmt.Fprint(w, firmware[:len(firmware)/2])
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	}))
+	defer stalled.Close()
+	healthy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = fmt.Fprint(w, firmware)
+	}))
+	defer healthy.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ota := &fakeOTA{
+		registerResponses: []otaclient.RegisterResponse{{VehicleToken: "tok-1"}},
+		checkInResponses:  []otaclient.CheckInResponse{{UpdateTarget: true, CampaignID: 1}, {}},
+		manifestResponses: []otaclient.Manifest{{
+			CampaignID: 1, TargetVersion: "1.1.0",
+			FileSize: int64(len(firmware)), SHA256: fmt.Sprintf("%x", sha256.Sum256([]byte(firmware))),
+			DownloadURL:  stalled.URL,
+			Edge:         &otaclient.ManifestEdge{EdgeID: "edge-0"},
+			FallbackURLs: []otaclient.FallbackURL{{URL: healthy.URL, EdgeID: "edge-1"}},
+		}},
+		onCheckIn: func(call int) {
+			if call == 1 {
+				cancel()
+			}
+		},
+	}
+	store := &fakeStore{load: state.Snapshot{VehicleID: "v1", Status: state.StatusIdle, CurrentVersion: "1.0.0"}}
+	// 전체 시간 제한이 없는 클라이언트를 써서, 유휴 타임아웃만으로 끊기는지 본다.
+	dl := downloader.New(t.TempDir(), &http.Client{}, downloader.WithIdleTimeout(50*time.Millisecond))
+	m := machine.New(ota, dl, &fakeInstaller{}, store, &fakeSignatureVerifier{}, nil, testIdentity, "enroll-key", fastCheckIn)
+
+	require.ErrorIs(t, runMachine(t, m, ctx, "1.0.0"), context.Canceled)
+
+	assert.Len(t, ota.manifestCalls, 1)
+	require.Len(t, ota.checkInCalls, 2)
+	update := ota.checkInCalls[1].LastUpdate
+	require.NotNil(t, update)
+	assert.Equal(t, string(state.ResultSucceeded), update.Result)
+	assert.Equal(t, "edge-1", update.EdgeID)
+}
+
 // MANIFEST-REQ-001: 다운로드 중 다시 받은 매니페스트가 일시 중지(409
 // CAMPAIGN_PAUSED)면 실패 결과 없이 IDLE로 돌아간다. 코드별 분류는
 // TestMachine_Run_ManifestNotTarget_GoesIdleWithoutFailureResult가 검증한다.

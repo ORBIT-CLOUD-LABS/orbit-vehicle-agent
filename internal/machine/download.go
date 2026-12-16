@@ -141,7 +141,7 @@ func canSwitchEdge(err error) bool {
 	if errors.As(err, &httpErr) {
 		return httpErr.StatusCode >= http.StatusInternalServerError && httpErr.StatusCode < 600
 	}
-	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+	if errors.Is(err, downloader.ErrIdleTimeout) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 		return true
 	}
 	var connErr *net.OpError
