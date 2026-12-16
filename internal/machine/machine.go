@@ -83,6 +83,10 @@ type Machine struct {
 
 	checkInInterval time.Duration
 	retryBackoffMax time.Duration
+
+	registrationRetryInitial time.Duration
+	registrationRetryMax     time.Duration
+
 	// 체크인 재시도 상태는 메인 루프와 업데이트 중 체크인이 번갈아 쓴다.
 	// withCheckInsDuringUpdate가 체크인 goroutine을 기다린 뒤 제어를 돌려준다.
 	checkInRetry  retryBackoff
@@ -149,6 +153,9 @@ func New(ota OTAClient, dl Downloader, inst Installer, store StateStore, verifie
 		checkInInterval: defaultCheckInInterval,
 		retryBackoffMax: defaultRetryBackoffMax,
 		rng:             newRand(),
+
+		registrationRetryInitial: defaultRegistrationRetryInitial,
+		registrationRetryMax:     defaultRegistrationRetryMax,
 	}
 	for _, opt := range opts {
 		opt(m)
@@ -160,8 +167,8 @@ func New(ota OTAClient, dl Downloader, inst Installer, store StateStore, verifie
 // 이어서 하고, ctx가 취소될 때까지 체크인을 반복한다. initialVersion은 아직
 // 저장된 상태가 없는 첫 실행의 버전이다.
 //
-// Run은 시작 자체를 못 할 때만 에러를 반환한다(상태 로드나 최초 등록 실패.
-// flow.md ③: 등록 키가 틀리면 차량은 시작 실패로 끝난다). 루프가 돌기
+// Run은 일시적인 시작 등록 실패를 재시도한다. 상태를 읽지 못하거나 등록 키가
+// 틀리는 등 시작을 계속할 수 없으면 에러를 반환한다. 루프가 돌기
 // 시작한 뒤에는 한 주기 안의 실패를 반환하지 않고 로그로 남긴 뒤 다음
 // 체크인에서 재시도한다. 이슈 #12에서 정한 재시도 정책("이번 시도 실패 →
 // 다음 주기에 재시도")을 따른다.
@@ -175,7 +182,7 @@ func (m *Machine) Run(ctx context.Context, initialVersion string) error {
 	m.checkInRetry = retryBackoff{}
 	m.manifestRetry = retryBackoff{}
 
-	if err := m.register(ctx, m.snap.CurrentVersion); err != nil {
+	if err := m.registerAtStartup(ctx, m.snap.CurrentVersion); err != nil {
 		return fmt.Errorf("register vehicle: %w", err)
 	}
 

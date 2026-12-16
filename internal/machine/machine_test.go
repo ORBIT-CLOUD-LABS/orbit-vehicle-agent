@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"math"
+	"net/http"
 	"testing"
 	"time"
 
@@ -621,17 +622,31 @@ func TestMachine_Run_GetManifestUnauthorized_ReregistersAndRetries(t *testing.T)
 	assert.Equal(t, state.ResultSucceeded, final.LastUpdate.Result)
 }
 
-// flow.md ③: 등록(최초) 실패는 재시도 없이 시작 실패로 끝난다.
+// flow.md ③: 등록 키나 요청이 거부되면 재시도 없이 시작 실패로 끝난다.
 func TestMachine_Run_InitialRegistrationFailure_ReturnsErrorWithoutRetry(t *testing.T) {
-	ota := &fakeOTA{
-		registerErrs: []error{&otaclient.APIError{StatusCode: 401, Code: otaclient.CodeInvalidEnrollmentKey}},
+	tests := []struct {
+		name   string
+		apiErr *otaclient.APIError
+	}{
+		{"잘못된 등록 키", &otaclient.APIError{StatusCode: http.StatusUnauthorized, Code: otaclient.CodeInvalidEnrollmentKey}},
+		{"접근 거부", &otaclient.APIError{StatusCode: http.StatusForbidden}},
+		{"잘못된 요청", &otaclient.APIError{StatusCode: http.StatusBadRequest}},
 	}
-	store := &fakeStore{load: state.Snapshot{VehicleID: "v1", Status: state.StatusIdle, CurrentVersion: "1.0.0"}}
-	m := machine.New(ota, &fakeDownloader{}, &fakeInstaller{}, store, &fakeSignatureVerifier{}, zap.NewNop(), testIdentity, "wrong-key")
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ota := &fakeOTA{registerErrs: []error{tt.apiErr}}
+			store := &fakeStore{load: state.Snapshot{VehicleID: "v1", Status: state.StatusIdle, CurrentVersion: "1.0.0"}}
+			m := machine.New(ota, &fakeDownloader{}, &fakeInstaller{}, store, &fakeSignatureVerifier{}, zap.NewNop(), testIdentity, "wrong-key")
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
 
-	err := runMachine(t, m, context.Background(), "1.0.0")
-	require.Error(t, err)
-	assert.Empty(t, ota.checkInCalls, "등록에 실패하면 체크인 루프를 시작하지 않아야 한다")
+			err := runMachine(t, m, ctx, "1.0.0")
+
+			require.ErrorIs(t, err, tt.apiErr)
+			assert.Len(t, ota.registerCalls, 1)
+			assert.Empty(t, ota.checkInCalls)
+		})
+	}
 }
 
 // 재시도 정책(이슈 #12): 체크인 자체가 실패하면 실패 사유를 저장하지 않고
