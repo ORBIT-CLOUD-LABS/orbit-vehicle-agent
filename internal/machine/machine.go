@@ -181,7 +181,7 @@ func (m *Machine) Run(ctx context.Context, initialVersion string) error {
 
 	m.resume(ctx)
 
-	for wait := m.pendingRetryWait(); ; wait = m.tick(ctx) {
+	for wait := m.checkInRetryWait(); ; wait = m.tick(ctx) {
 		if wait > 0 {
 			select {
 			case <-ctx.Done():
@@ -224,7 +224,7 @@ func (m *Machine) tick(ctx context.Context) time.Duration {
 		if ctx.Err() != nil {
 			return 0
 		}
-		return max(m.retryCheckIn("check-in failed, retrying next cycle", err), time.Until(m.manifestRetry.next))
+		return m.retryCheckIn("check-in failed, retrying next cycle", err)
 	}
 	m.checkInRetry = retryBackoff{}
 
@@ -241,17 +241,14 @@ func (m *Machine) tick(ctx context.Context) time.Duration {
 	}
 
 	next := m.nextCheckIn(resp)
-	if resp.UpdateTarget {
+	if !resp.UpdateTarget {
+		m.manifestRetry = retryBackoff{}
+	} else if !time.Now().Before(m.manifestRetry.next) {
 		m.withCheckInsDuringUpdate(ctx, next, func(ctx context.Context) {
 			m.performUpdate(ctx, resp.CampaignID, next)
 		})
-	} else {
-		m.manifestRetry = retryBackoff{}
 	}
-	if wait := m.pendingRetryWait(); wait > 0 {
-		return wait
-	}
-	return m.jittered(next)
+	return max(m.jittered(next), m.checkInRetryWait())
 }
 
 // nextCheckIn은 체크인 응답에서 다음 체크인까지 기다릴 시간을 정한다. 서버가
@@ -267,7 +264,7 @@ func (m *Machine) nextCheckIn(resp otaclient.CheckInResponse) time.Duration {
 // 설치한다. DOWNLOADING/INSTALLING 전이는 해당 동작 전에 먼저 저장한다
 // (이슈 #12: "상태 전이는 다음 상태를 먼저 저장한 뒤 동작합니다"). 도중의
 // 실패는 결과로 기록하고 IDLE로 돌아간다. 일시적 실패는 상태를 바꾸지 않아
-// 다음 체크인 주기에 처음부터 다시 시도한다.
+// 매니페스트 대기 시간이 지난 뒤 다음 체크인 주기에 다시 시도한다.
 func (m *Machine) performUpdate(ctx context.Context, campaignID int64, retryBase time.Duration) {
 	if rejection, rejected := m.snap.SignatureRejections[campaignID]; rejected &&
 		(rejection.MissingKeyID == "" || !m.verifier.HasKey(rejection.MissingKeyID)) {

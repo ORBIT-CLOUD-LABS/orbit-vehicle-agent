@@ -20,8 +20,8 @@ type retryBackoff struct {
 	next     time.Time
 }
 
-// WithRetryBackoffMax는 OTA 요청 실패 뒤 실제 대기 시간의 상한을 정한다.
-// 0 이하는 기본값(5분)을 사용한다.
+// WithRetryBackoffMax는 OTA 요청 실패 뒤 대기 시간의 상한을 정한다.
+// 기본 요청 간격이 더 길면 그 간격을 상한으로 쓴다. 0 이하는 기본값(5분)을 사용한다.
 func WithRetryBackoffMax(limit time.Duration) Option {
 	return func(m *Machine) {
 		if limit > 0 {
@@ -30,8 +30,8 @@ func WithRetryBackoffMax(limit time.Duration) Option {
 	}
 }
 
-func (m *Machine) pendingRetryWait() time.Duration {
-	return max(0, time.Until(m.checkInRetry.next), time.Until(m.manifestRetry.next))
+func (m *Machine) checkInRetryWait() time.Duration {
+	return max(0, time.Until(m.checkInRetry.next))
 }
 
 func (m *Machine) retryCheckIn(message string, err error) time.Duration {
@@ -65,8 +65,11 @@ func (m *Machine) scheduleRetry(retry *retryBackoff, base time.Duration, at step
 }
 
 func (m *Machine) retryDelay(base time.Duration, failures int, retryAfter time.Duration) time.Duration {
-	limit := m.retryBackoffMax
+	limit := max(m.retryBackoffMax, base)
 	floor := min(retryAfter, limit)
+	if floor == limit {
+		return limit
+	}
 	delay := max(exponentialWait(base, limit, failures), floor)
 	// 지원 범위 안에서 jitter를 뽑아 상한까지 간 차량의 재시도도 흩는다.
 	low := max(float64(floor), float64(delay)*(1-checkInJitter))
