@@ -49,15 +49,36 @@ func TestRetryDelay_BaseIntervalAboveConfiguredCap(t *testing.T) {
 	}
 }
 
-func TestRetryDelay_RetryAfterAtOrAboveCapUsesExactCap(t *testing.T) {
+func TestRetryDelay_RetryAfterNearOrAboveCapSpreadsUpward(t *testing.T) {
 	const configuredCap = 5 * time.Minute
-	m := &Machine{retryBackoffMax: configuredCap, rng: rand.New(rand.NewPCG(1, 2))}
-	for _, base := range []time.Duration{30 * time.Second, 10 * time.Minute} {
-		effectiveCap := max(base, configuredCap)
-		for _, retryAfter := range []time.Duration{effectiveCap, time.Hour} {
-			for range 4 {
-				assert.Equal(t, effectiveCap, m.retryDelay(base, 1, retryAfter))
-			}
-		}
+	tests := []struct {
+		name       string
+		base       time.Duration
+		retryAfter time.Duration
+		min        time.Duration
+		max        time.Duration
+	}{
+		{"상한 바로 아래", 30 * time.Second, 290 * time.Second, 290 * time.Second, 348 * time.Second},
+		{"상한과 같음", 30 * time.Second, configuredCap, configuredCap, 6 * time.Minute},
+		{"상한을 넘음", 30 * time.Second, time.Hour, configuredCap, 6 * time.Minute},
+		{"기본 간격이 실효 상한", 10 * time.Minute, time.Hour, 10 * time.Minute, 12 * time.Minute},
 	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			m := &Machine{retryBackoffMax: configuredCap, rng: rand.New(rand.NewPCG(1, 2))}
+			shortest, longest := time.Duration(math.MaxInt64), time.Duration(0)
+			for range 1000 {
+				wait := m.retryDelay(tt.base, 1, tt.retryAfter)
+				shortest, longest = min(shortest, wait), max(longest, wait)
+			}
+			assert.GreaterOrEqual(t, shortest, tt.min)
+			assert.LessOrEqual(t, longest, tt.max)
+			assert.Greater(t, longest-shortest, (tt.max-tt.min)*9/10, "허용 범위에 고르게 흩어져야 한다")
+		})
+	}
+}
+
+func TestRetryDelay_ClampsOverflowToMaxDuration(t *testing.T) {
+	m := &Machine{retryBackoffMax: math.MaxInt64, rng: rand.New(rand.NewPCG(1, 2))}
+	assert.Equal(t, time.Duration(math.MaxInt64), m.retryDelay(30*time.Second, 1, math.MaxInt64))
 }

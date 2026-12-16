@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"time"
@@ -22,6 +23,7 @@ type retryBackoff struct {
 
 // WithRetryBackoffMax는 OTA 요청 실패 뒤 대기 시간의 상한을 정한다.
 // 기본 요청 간격이 더 길면 그 간격을 상한으로 쓴다. 0 이하는 기본값(5분)을 사용한다.
+// Retry-After를 따를 때는 jitter를 더해 상한을 최대 20% 넘을 수 있다.
 func WithRetryBackoffMax(limit time.Duration) Option {
 	return func(m *Machine) {
 		if limit > 0 {
@@ -67,18 +69,17 @@ func (m *Machine) scheduleRetry(retry *retryBackoff, base time.Duration, at step
 func (m *Machine) retryDelay(base time.Duration, failures int, retryAfter time.Duration) time.Duration {
 	limit := max(m.retryBackoffMax, base)
 	floor := min(retryAfter, limit)
-	if floor == limit {
-		return limit
-	}
 	delay := max(exponentialWait(base, limit, failures), floor)
-	// 지원 범위 안에서 jitter를 뽑아 상한까지 간 차량의 재시도도 흩는다.
+	// Retry-After보다 일찍 재시도하지 않으면서 같은 값을 받은 차량들도 흩어지도록,
+	// Retry-After 위로는 상한을 넘더라도 jitter 폭을 남긴다.
 	low := max(float64(floor), float64(delay)*(1-checkInJitter))
-	high := min(float64(limit), float64(delay)*(1+checkInJitter))
+	ceiling := max(float64(limit), float64(floor)*(1+checkInJitter))
+	high := min(ceiling, float64(delay)*(1+checkInJitter))
 	m.rngMu.Lock()
 	wait := low + (high-low)*m.rng.Float64()
 	m.rngMu.Unlock()
-	if wait >= float64(limit) {
-		return limit
+	if wait >= math.MaxInt64 {
+		return math.MaxInt64
 	}
 	return time.Duration(wait)
 }
