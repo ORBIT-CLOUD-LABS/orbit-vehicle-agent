@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -230,7 +231,90 @@ func TestDownloader_Download_IdleTimeout_StalledBody(t *testing.T) {
 	var downloadErr *downloader.Error
 	require.ErrorAs(t, err, &downloadErr)
 	assert.Equal(t, downloader.FailureDownloadFailed, downloadErr.Reason)
-	assertNoFilesLeft(t, dataDir, 1)
+	partial, err := os.ReadFile(d.Path(1) + ".tmp")
+	require.NoError(t, err)
+	assert.Equal(t, content[:len(content)/2], partial)
+}
+
+func TestDownloader_Download_Resume(t *testing.T) {
+	first := []byte("firmware-image")
+	const offset = 5
+	tests := []struct {
+		name         string
+		content      []byte
+		wantRange    string
+		contentRange string
+		body         []byte
+		wantMismatch bool
+		wantBadRange bool
+	}{
+		{name: "다음 Edge에서 이어받기", content: first, wantRange: "bytes=5-", contentRange: "bytes 5-13/14", body: first[offset:]},
+		{name: "Range를 무시한 전체 응답", content: first, wantRange: "bytes=5-", body: first},
+		{name: "매니페스트 해시 변경", content: []byte("another image!"), body: []byte("another image!")},
+		{name: "잘못된 시작 위치", content: first, wantRange: "bytes=5-", contentRange: "bytes 4-13/14", body: first[offset-1:], wantBadRange: true},
+		{name: "이어받은 파일의 해시 불일치", content: first, wantRange: "bytes=5-", contentRange: "bytes 5-13/14", body: []byte("xxxxxxxxx"), wantMismatch: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			stalled := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				assert.Empty(t, r.Header.Get("Range"))
+				w.Header().Set("Content-Length", fmt.Sprint(len(first)))
+				_, _ = w.Write(first[:offset])
+			}))
+			defer stalled.Close()
+			dataDir := t.TempDir()
+			d := downloader.New(dataDir, stalled.Client())
+			_, err := d.Download(context.Background(), 1, stalled.URL, int64(len(first)), sha256Hex(first))
+			require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+
+			if tt.wantRange != "" {
+				unavailable := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					assert.Equal(t, tt.wantRange, r.Header.Get("Range"))
+					w.WriteHeader(http.StatusServiceUnavailable)
+				}))
+				defer unavailable.Close()
+				_, err = d.Download(context.Background(), 1, unavailable.URL, int64(len(first)), sha256Hex(first))
+				var httpErr *downloader.HTTPError
+				require.ErrorAs(t, err, &httpErr)
+				assert.Equal(t, http.StatusServiceUnavailable, httpErr.StatusCode)
+			}
+
+			fallback := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				assert.Equal(t, tt.wantRange, r.Header.Get("Range"))
+				if tt.contentRange != "" {
+					w.Header().Set("Content-Range", tt.contentRange)
+					w.WriteHeader(http.StatusPartialContent)
+				}
+				_, _ = w.Write(tt.body)
+			}))
+			defer fallback.Close()
+
+			// 디스크에 저장된 부분으로 새 다운로더에서도 이어받는다.
+			d = downloader.New(dataDir, fallback.Client())
+			result, err := d.Download(context.Background(), 1, fallback.URL, int64(len(tt.content)), strings.ToUpper(sha256Hex(tt.content)))
+			switch {
+			case tt.wantBadRange:
+				require.ErrorContains(t, err, "content-range")
+				partial, err := os.ReadFile(d.Path(1) + ".tmp")
+				require.NoError(t, err)
+				assert.Equal(t, first[:offset], partial)
+			case tt.wantMismatch:
+				var downloadErr *downloader.Error
+				require.ErrorAs(t, err, &downloadErr)
+				assert.Equal(t, downloader.FailureHashMismatch, downloadErr.Reason)
+				assertNoFilesLeft(t, dataDir, 1)
+			default:
+				require.NoError(t, err)
+				assert.Equal(t, sha256Hex(tt.content), result.SHA256)
+				written, err := os.ReadFile(result.Path)
+				require.NoError(t, err)
+				assert.Equal(t, tt.content, written)
+				entries, err := os.ReadDir(filepath.Dir(result.Path))
+				require.NoError(t, err)
+				require.Len(t, entries, 1)
+			}
+		})
+	}
 }
 
 func TestDownloader_Download_IdleTimeout_SlowBodyKeepsGoing(t *testing.T) {
@@ -277,7 +361,9 @@ func TestDownloader_Download_IdleTimeout_CallerCancelIsNotIdleTimeout(t *testing
 
 	require.Error(t, err)
 	assert.NotErrorIs(t, err, downloader.ErrIdleTimeout)
-	assertNoFilesLeft(t, dataDir, 1)
+	partial, err := os.ReadFile(d.Path(1) + ".tmp")
+	require.NoError(t, err)
+	assert.Equal(t, "firm", string(partial))
 }
 
 // DOWNLOAD-REQ-001

@@ -147,6 +147,14 @@ func (d *Downloader) Download(ctx context.Context, campaignID int64, downloadURL
 		return Result{}, fmt.Errorf("campaign id %d: must be positive", campaignID)
 	}
 
+	path := d.Path(campaignID)
+	tmpPath := path + ".tmp"
+	shaPath := tmpPath + ".sha256"
+	offset, err := partialSize(ctx, tmpPath, shaPath, fileSize, expectedSHA256)
+	if err != nil {
+		return Result{}, err
+	}
+
 	// 유휴 타임아웃은 이 요청만 끊어야 한다. ctx를 취소하면 호출자가 다운로드
 	// 전체가 중단된 것으로 보기 때문이다.
 	reqCtx, cancel := context.WithCancelCause(ctx)
@@ -157,6 +165,12 @@ func (d *Downloader) Download(ctx context.Context, campaignID int64, downloadURL
 		return Result{}, fmt.Errorf("build download request: %w", err)
 	}
 
+	// 다른 Edge에서도 같은 표현의 바이트 위치를 사용한다.
+	req.Header.Set("Accept-Encoding", "identity")
+	if offset > 0 {
+		req.Header.Set("Range", fmt.Sprintf("bytes=%d-", offset))
+	}
+
 	resp, err := d.httpClient.Do(req)
 	if err != nil {
 		return Result{}, &Error{Reason: FailureDownloadFailed, Err: fmt.Errorf("call cdn: %w", err)}
@@ -165,90 +179,163 @@ func (d *Downloader) Download(ctx context.Context, campaignID int64, downloadURL
 
 	switch resp.StatusCode {
 	case http.StatusOK:
+		offset = 0
+	case http.StatusPartialContent:
+		wantRange := fmt.Sprintf("bytes %d-%d/%d", offset, fileSize-1, fileSize)
+		if value := resp.Header.Get("Content-Range"); offset == 0 || !strings.EqualFold(value, wantRange) {
+			return Result{}, &Error{Reason: FailureDownloadFailed, Err: fmt.Errorf("unexpected content-range %q for offset %d and size %d", value, offset, fileSize)}
+		}
 	case http.StatusForbidden, http.StatusGone:
 		return Result{}, &HTTPError{StatusCode: resp.StatusCode, cause: ErrManifestExpired}
 	default:
 		return Result{}, &Error{Reason: FailureDownloadFailed, Err: &HTTPError{StatusCode: resp.StatusCode}}
 	}
 
-	path := d.Path(campaignID)
 	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
 		return Result{}, fmt.Errorf("create downloads dir: %w", err)
 	}
 
-	// fileSize보다 1바이트만 더 읽는다. 크기 초과는 판정하되 초과분을 전부
-	// 디스크에 쓰지 않기 위해서다.
-	var body io.Reader = io.LimitReader(resp.Body, fileSize+1)
-	if d.idleTimeout > 0 {
-		timer := time.AfterFunc(d.idleTimeout, func() { cancel(ErrIdleTimeout) })
-		defer timer.Stop()
-		body = &idleTimeoutReader{r: body, timer: timer, timeout: d.idleTimeout}
+	keepPartial := false
+	defer func() {
+		if !keepPartial {
+			os.Remove(tmpPath)
+			os.Remove(shaPath)
+		}
+	}()
+	if offset == 0 {
+		if err := os.WriteFile(shaPath, []byte(expectedSHA256), 0o600); err != nil {
+			return Result{}, fmt.Errorf("write partial download sha256: %w", err)
+		}
 	}
 
-	tmpPath := path + ".tmp"
+	// 크기 초과를 검출할 1바이트만 추가로 읽는다.
+	body := downloadBodyReader{
+		r:       io.LimitReader(resp.Body, fileSize-offset+1),
+		timeout: d.idleTimeout,
+		cancel:  cancel,
+	}
+	defer body.stop()
 
-	written, actualSHA256, err := writeAndHash(tmpPath, body)
+	written, actualSHA256, err := writeAndHash(ctx, tmpPath, offset, &body)
 	if err != nil {
-		os.Remove(tmpPath)
-		// 유휴 타임아웃으로 끊긴 읽기는 context.Canceled로 끝난다. 호출자가
-		// 종료 신호로 오해하지 않도록 원래 에러 대신 ErrIdleTimeout을 담는다.
-		if errors.Is(context.Cause(reqCtx), ErrIdleTimeout) {
-			err = ErrIdleTimeout
+		var readErr *bodyReadError
+		if errors.As(err, &readErr) {
+			keepPartial = written > 0 && written < fileSize
+			err = readErr.err
+			// 요청별 유휴 타임아웃은 상위 context의 취소와 구분한다.
+			if errors.Is(context.Cause(reqCtx), ErrIdleTimeout) {
+				err = ErrIdleTimeout
+			}
 		}
 		return Result{}, &Error{Reason: FailureDownloadFailed, Err: fmt.Errorf("stream download body: %w", err)}
 	}
 
 	if written != fileSize {
-		os.Remove(tmpPath)
 		return Result{}, &Error{Reason: FailureDownloadFailed, Err: fmt.Errorf("downloaded size %d does not match expected %d", written, fileSize)}
 	}
 
 	if !strings.EqualFold(actualSHA256, expectedSHA256) {
-		os.Remove(tmpPath)
 		return Result{}, &Error{Reason: FailureHashMismatch, Err: fmt.Errorf("sha256 %s does not match expected %s", actualSHA256, expectedSHA256)}
 	}
 
 	if err := os.Rename(tmpPath, path); err != nil {
-		os.Remove(tmpPath)
 		return Result{}, fmt.Errorf("rename downloaded file: %w", err)
 	}
 
 	return Result{Path: path, Size: written, SHA256: actualSHA256}, nil
 }
 
-// idleTimeoutReader는 데이터를 읽을 때마다 timer를 timeout으로 다시 시작한다.
-// timer가 끝나면 요청을 취소하므로, 막혀 있던 Read도 에러로 돌아온다.
-type idleTimeoutReader struct {
+// partialSize는 같은 SHA-256을 가진 미완성 파일의 크기를 반환한다.
+func partialSize(ctx context.Context, tmpPath, shaPath string, fileSize int64, expectedSHA256 string) (int64, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	info, err := os.Stat(tmpPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, fmt.Errorf("stat partial download: %w", err)
+	}
+	sha, err := os.ReadFile(shaPath)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return 0, fmt.Errorf("read partial download sha256: %w", err)
+	}
+	if err == nil && strings.EqualFold(string(sha), expectedSHA256) && info.Size() < fileSize {
+		return info.Size(), nil
+	}
+	if err := os.Remove(tmpPath); err != nil {
+		return 0, fmt.Errorf("remove stale partial download: %w", err)
+	}
+	if err := os.Remove(shaPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return 0, fmt.Errorf("remove stale partial download sha256: %w", err)
+	}
+	return 0, nil
+}
+
+// bodyReadError는 임시 파일에 쓰는 중에 난 오류와 본문 읽기 오류를 구분한다.
+type bodyReadError struct{ err error }
+
+func (e *bodyReadError) Error() string { return e.err.Error() }
+func (e *bodyReadError) Unwrap() error { return e.err }
+
+type downloadBodyReader struct {
 	r       io.Reader
 	timer   *time.Timer
 	timeout time.Duration
+	cancel  context.CancelCauseFunc
 }
 
-func (r *idleTimeoutReader) Read(p []byte) (int, error) {
+func (r *downloadBodyReader) Read(p []byte) (int, error) {
+	// 이어받기 전 디스크에 남은 부분을 해시하는 시간은 본문 대기에 포함하지 않는다.
+	if r.timer == nil && r.timeout > 0 {
+		r.timer = time.AfterFunc(r.timeout, func() { r.cancel(ErrIdleTimeout) })
+	}
 	n, err := r.r.Read(p)
-	if n > 0 {
+	if n > 0 && r.timer != nil {
 		r.timer.Reset(r.timeout)
+	}
+	if err != nil && err != io.EOF {
+		return n, &bodyReadError{err: err}
 	}
 	return n, err
 }
 
-// writeAndHash는 src를 tmpPath에 새 파일로 스트리밍해 쓰면서 SHA-256
-// 다이제스트를 계산한다. 메모리에는 버퍼 하나 분량만 둔다.
-func writeAndHash(tmpPath string, src io.Reader) (written int64, sha256Hex string, err error) {
-	file, err := os.Create(tmpPath)
+func (r *downloadBodyReader) stop() {
+	if r.timer != nil {
+		r.timer.Stop()
+	}
+}
+
+// writeAndHash는 기존 부분을 해시에 넣은 뒤 새 바이트를 같은 파일에 쓴다.
+func writeAndHash(ctx context.Context, tmpPath string, offset int64, src io.Reader) (int64, string, error) {
+	if err := ctx.Err(); err != nil {
+		return offset, "", &bodyReadError{err: err}
+	}
+	flags := os.O_RDWR
+	if offset == 0 {
+		flags |= os.O_CREATE | os.O_TRUNC
+	}
+	file, err := os.OpenFile(tmpPath, flags, 0o666)
 	if err != nil {
-		return 0, "", fmt.Errorf("create temp download file: %w", err)
+		return 0, "", fmt.Errorf("open temp download file: %w", err)
 	}
 
 	hasher := sha256.New()
-	written, copyErr := io.Copy(io.MultiWriter(file, hasher), src)
-	closeErr := file.Close()
-
-	if copyErr != nil {
-		return written, "", copyErr
+	if offset > 0 {
+		if _, err := io.CopyN(hasher, file, offset); err != nil {
+			file.Close()
+			return 0, "", fmt.Errorf("hash partial download: %w", err)
+		}
 	}
+	written, copyErr := io.Copy(io.MultiWriter(file, hasher), src)
+	written += offset
+	closeErr := file.Close()
 	if closeErr != nil {
 		return written, "", fmt.Errorf("close temp download file: %w", closeErr)
+	}
+	if copyErr != nil {
+		return written, "", copyErr
 	}
 
 	return written, hex.EncodeToString(hasher.Sum(nil)), nil
