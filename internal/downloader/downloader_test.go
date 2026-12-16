@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -313,6 +314,68 @@ func TestDownloader_Download_Resume(t *testing.T) {
 				require.NoError(t, err)
 				require.Len(t, entries, 1)
 			}
+		})
+	}
+}
+
+func TestDownloader_Download_RangeNotSatisfiable(t *testing.T) {
+	content := []byte("firmware-image")
+	sha := sha256Hex(content)
+	tests := []struct {
+		name             string
+		hasPartial       bool
+		finalStatus      int
+		wantRequestCount int32
+	}{
+		{name: "부분 파일 삭제 후 전체 다운로드", hasPartial: true, finalStatus: http.StatusOK, wantRequestCount: 2},
+		{name: "전체 요청도 416이면 종료", hasPartial: true, finalStatus: http.StatusRequestedRangeNotSatisfiable, wantRequestCount: 2},
+		{name: "전체 요청의 5xx를 반환", hasPartial: true, finalStatus: http.StatusBadGateway, wantRequestCount: 2},
+		{name: "처음부터 전체 요청이면 재시도하지 않음", finalStatus: http.StatusRequestedRangeNotSatisfiable, wantRequestCount: 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dataDir := t.TempDir()
+			tmpPath := filepath.Join(dataDir, "downloads", "1.bin.tmp")
+			shaPath := tmpPath + ".sha256"
+			if tt.hasPartial {
+				require.NoError(t, os.MkdirAll(filepath.Dir(tmpPath), 0o750))
+				require.NoError(t, os.WriteFile(tmpPath, []byte("stale"), 0o600))
+				require.NoError(t, os.WriteFile(shaPath, []byte(sha), 0o600))
+			}
+
+			var requests atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if requests.Add(1) == 1 && tt.hasPartial {
+					assert.Equal(t, "bytes=5-", r.Header.Get("Range"))
+					w.Header().Set("Content-Range", "bytes */14")
+					w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+					return
+				}
+				assert.Empty(t, r.Header.Get("Range"))
+				assert.NoFileExists(t, tmpPath)
+				assert.NoFileExists(t, shaPath)
+				w.WriteHeader(tt.finalStatus)
+				if tt.finalStatus == http.StatusOK {
+					_, _ = w.Write(content)
+				}
+			}))
+			defer server.Close()
+
+			d := downloader.New(dataDir, server.Client())
+			result, err := d.Download(context.Background(), 1, server.URL, int64(len(content)), sha)
+			assert.Equal(t, tt.wantRequestCount, requests.Load())
+			if tt.finalStatus != http.StatusOK {
+				var httpErr *downloader.HTTPError
+				require.ErrorAs(t, err, &httpErr)
+				assert.Equal(t, tt.finalStatus, httpErr.StatusCode)
+				assertNoFilesLeft(t, dataDir, 1)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, sha, result.SHA256)
+			written, err := os.ReadFile(result.Path)
+			require.NoError(t, err)
+			assert.Equal(t, content, written)
 		})
 	}
 }

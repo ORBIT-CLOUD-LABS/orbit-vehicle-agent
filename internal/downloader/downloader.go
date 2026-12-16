@@ -136,6 +136,7 @@ func (d *Downloader) downloadsDir() string {
 // Download는 downloadURL을 받아 파일 전체를 메모리에 올리지 않고
 // <dataDir>/downloads/<campaignID>.bin에 쓴 뒤, 쓴 크기를 fileSize와,
 // SHA-256 다이제스트를 expectedSHA256(hex)과 비교해 검증한다.
+// Range 요청이 416을 받으면 부분 파일을 지우고 전체 파일을 한 번 요청한다.
 //
 // 실패한 HTTP 응답은 errors.As로 *HTTPError를 확인할 수 있다. 403/410
 // 응답은 errors.Is로 ErrManifestExpired도 확인할 수 있다. 다른 HTTP 응답
@@ -167,11 +168,21 @@ func (d *Downloader) Download(ctx context.Context, campaignID int64, downloadURL
 
 	// 다른 Edge에서도 같은 표현의 바이트 위치를 사용한다.
 	req.Header.Set("Accept-Encoding", "identity")
+	firstReq := req
 	if offset > 0 {
-		req.Header.Set("Range", fmt.Sprintf("bytes=%d-", offset))
+		firstReq = req.Clone(reqCtx)
+		firstReq.Header.Set("Range", fmt.Sprintf("bytes=%d-", offset))
 	}
 
-	resp, err := d.httpClient.Do(req)
+	resp, err := d.httpClient.Do(firstReq)
+	if err == nil && offset > 0 && resp.StatusCode == http.StatusRequestedRangeNotSatisfiable {
+		resp.Body.Close()
+		if err := removePartial(ctx, tmpPath, shaPath); err != nil {
+			return Result{}, err
+		}
+		offset = 0
+		resp, err = d.httpClient.Do(req)
+	}
 	if err != nil {
 		return Result{}, &Error{Reason: FailureDownloadFailed, Err: fmt.Errorf("call cdn: %w", err)}
 	}
@@ -264,13 +275,20 @@ func partialSize(ctx context.Context, tmpPath, shaPath string, fileSize int64, e
 	if err == nil && strings.EqualFold(string(sha), expectedSHA256) && info.Size() < fileSize {
 		return info.Size(), nil
 	}
-	if err := os.Remove(tmpPath); err != nil {
-		return 0, fmt.Errorf("remove stale partial download: %w", err)
+	return 0, removePartial(ctx, tmpPath, shaPath)
+}
+
+func removePartial(ctx context.Context, tmpPath, shaPath string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := os.Remove(tmpPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("remove stale partial download: %w", err)
 	}
 	if err := os.Remove(shaPath); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return 0, fmt.Errorf("remove stale partial download sha256: %w", err)
+		return fmt.Errorf("remove stale partial download sha256: %w", err)
 	}
-	return 0, nil
+	return nil
 }
 
 // bodyReadError는 임시 파일에 쓰는 중에 난 오류와 본문 읽기 오류를 구분한다.
