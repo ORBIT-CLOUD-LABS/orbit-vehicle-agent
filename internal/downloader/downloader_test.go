@@ -205,6 +205,80 @@ func TestDownloader_Download_Timeout(t *testing.T) {
 	assert.True(t, netErr.Timeout())
 }
 
+func TestDownloader_Download_IdleTimeout_StalledBody(t *testing.T) {
+	content := []byte("firmware-image-bytes")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(content[:len(content)/2])
+		w.(http.Flusher).Flush()
+		// 연결을 닫지 않고 멈춘다. 상대가 RST·FIN 없이 사라진 경우를 흉내 낸다.
+		<-r.Context().Done()
+	}))
+	defer server.Close()
+
+	// 유휴 타임아웃이 동작하지 않으면 테스트가 이 시간 뒤에 끝난다.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	dataDir := t.TempDir()
+	d := downloader.New(dataDir, server.Client(), downloader.WithIdleTimeout(50*time.Millisecond))
+
+	_, err := d.Download(ctx, 1, server.URL, int64(len(content)), sha256Hex(content))
+
+	require.ErrorIs(t, err, downloader.ErrIdleTimeout)
+	assert.NotErrorIs(t, err, context.Canceled, "idle timeout must not look like a shutdown")
+	assert.NoError(t, ctx.Err(), "idle timeout must not cancel the caller's context")
+	var downloadErr *downloader.Error
+	require.ErrorAs(t, err, &downloadErr)
+	assert.Equal(t, downloader.FailureDownloadFailed, downloadErr.Reason)
+	assertNoFilesLeft(t, dataDir, 1)
+}
+
+func TestDownloader_Download_IdleTimeout_SlowBodyKeepsGoing(t *testing.T) {
+	const (
+		idleTimeout = 100 * time.Millisecond
+		chunkDelay  = 20 * time.Millisecond
+	)
+	content := []byte("firmware-image-bytes")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		for _, b := range content {
+			time.Sleep(chunkDelay)
+			_, _ = w.Write([]byte{b})
+			w.(http.Flusher).Flush()
+		}
+	}))
+	defer server.Close()
+
+	d := downloader.New(t.TempDir(), server.Client(), downloader.WithIdleTimeout(idleTimeout))
+
+	start := time.Now()
+	result, err := d.Download(context.Background(), 1, server.URL, int64(len(content)), sha256Hex(content))
+
+	require.NoError(t, err)
+	assert.Equal(t, int64(len(content)), result.Size)
+	assert.Greater(t, time.Since(start), idleTimeout, "the whole download should outlast the idle timeout")
+}
+
+func TestDownloader_Download_IdleTimeout_CallerCancelIsNotIdleTimeout(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("firm"))
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	}))
+	defer server.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+
+	dataDir := t.TempDir()
+	d := downloader.New(dataDir, server.Client(), downloader.WithIdleTimeout(time.Minute))
+
+	_, err := d.Download(ctx, 1, server.URL, 10, "deadbeef")
+
+	require.Error(t, err)
+	assert.NotErrorIs(t, err, downloader.ErrIdleTimeout)
+	assertNoFilesLeft(t, dataDir, 1)
+}
+
 // DOWNLOAD-REQ-001
 func TestDownloader_Download_StopsReadingPastFileSize(t *testing.T) {
 	const fileSize = 10
