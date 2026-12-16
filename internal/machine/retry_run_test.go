@@ -28,7 +28,8 @@ func TestMachine_Run_CheckInBackoffAndReset(t *testing.T) {
 		checkInErrs: []error{
 			&net.OpError{Op: "dial", Err: errBoom}, unavailable,
 			&otaclient.APIError{StatusCode: http.StatusTooManyRequests}, unavailable, nil,
-			unavailable, unavailable, nil,
+			&otaclient.APIError{StatusCode: http.StatusTooManyRequests, RetryAfter: 5 * time.Millisecond},
+			&otaclient.APIError{StatusCode: http.StatusServiceUnavailable, RetryAfter: time.Hour}, nil,
 		},
 		onCheckIn: func(call int) {
 			if call == 7 {
@@ -44,7 +45,7 @@ func TestMachine_Run_CheckInBackoffAndReset(t *testing.T) {
 	require.ErrorIs(t, runMachine(t, m, ctx, "1.0.0"), context.Canceled)
 
 	assertRetryLog(t, logs, "check-in failed, retrying next cycle",
-		[]int{1, 2, 3, 4, 1, 2}, []time.Duration{800 * time.Microsecond, 1600 * time.Microsecond, 3200 * time.Microsecond, 4800 * time.Microsecond, 800 * time.Microsecond, 1600 * time.Microsecond})
+		[]int{1, 2, 3, 4, 1, 2}, []time.Duration{800 * time.Microsecond, 1600 * time.Microsecond, 3200 * time.Microsecond, 4800 * time.Microsecond, 5 * time.Millisecond, 6 * time.Millisecond})
 	assert.GreaterOrEqual(t, ota.checkInTimes[5].Sub(ota.checkInTimes[4]), 800*time.Millisecond)
 }
 
@@ -111,7 +112,7 @@ func TestMachine_Run_CheckInsDuringUpdateBackOff(t *testing.T) {
 func TestMachine_Run_ManifestRefreshBacksOff(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	const expectedWait = 800 * time.Microsecond
+	const retryAfter = 20 * time.Millisecond
 	ota := &fakeOTA{
 		registerResponses: []otaclient.RegisterResponse{{VehicleToken: "tok-1"}},
 		checkInResponses:  []otaclient.CheckInResponse{{UpdateTarget: true, CampaignID: 1}, {}},
@@ -119,7 +120,7 @@ func TestMachine_Run_ManifestRefreshBacksOff(t *testing.T) {
 			CampaignID: 1, TargetVersion: "1.1.0", DownloadURL: "https://cdn.example/firmware",
 			URLExpiresAt: time.Now().Add(-time.Hour),
 		}},
-		manifestErrs: []error{nil, &otaclient.APIError{StatusCode: http.StatusServiceUnavailable}},
+		manifestErrs: []error{nil, &otaclient.APIError{StatusCode: http.StatusServiceUnavailable, RetryAfter: retryAfter}},
 		onCheckIn: func(call int) {
 			if call == 1 {
 				cancel()
@@ -134,10 +135,10 @@ func TestMachine_Run_ManifestRefreshBacksOff(t *testing.T) {
 
 	require.ErrorIs(t, runMachine(t, m, ctx, "1.0.0"), context.Canceled)
 
-	assertRetryLog(t, logs, "refresh manifest failed, retrying next cycle", []int{1}, []time.Duration{expectedWait})
+	assertRetryLog(t, logs, "refresh manifest failed, retrying next cycle", []int{1}, []time.Duration{retryAfter})
 	assert.Equal(t, []int64{1, 1}, ota.manifestCalls)
 	assert.Empty(t, dl.calls)
-	assert.GreaterOrEqual(t, ota.checkInTimes[1].Sub(ota.checkInTimes[0]), expectedWait)
+	assert.GreaterOrEqual(t, ota.checkInTimes[1].Sub(ota.checkInTimes[0]), retryAfter)
 }
 
 func assertRetryLog(t *testing.T, logs *observer.ObservedLogs, message string, counts []int, waits []time.Duration) {

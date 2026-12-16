@@ -51,7 +51,12 @@ func (m *Machine) retryManifest(ctx context.Context, base time.Duration, message
 
 func (m *Machine) scheduleRetry(retry *retryBackoff, base time.Duration, at step, message string, err error) time.Duration {
 	retry.failures++
-	wait := m.retryDelay(base, retry.failures)
+	var retryAfter time.Duration
+	var apiErr *otaclient.APIError
+	if errors.As(err, &apiErr) {
+		retryAfter = apiErr.RetryAfter
+	}
+	wait := m.retryDelay(base, retry.failures, retryAfter)
 	retry.next = time.Now().Add(wait)
 	m.logger.Warn(message, at.field(), zap.Error(err),
 		zap.Int("consecutive_failures", retry.failures), zap.Duration("next_wait", wait),
@@ -59,11 +64,12 @@ func (m *Machine) scheduleRetry(retry *retryBackoff, base time.Duration, at step
 	return wait
 }
 
-func (m *Machine) retryDelay(base time.Duration, failures int) time.Duration {
+func (m *Machine) retryDelay(base time.Duration, failures int, retryAfter time.Duration) time.Duration {
 	limit := m.retryBackoffMax
-	delay := exponentialWait(base, limit, failures)
+	floor := min(retryAfter, limit)
+	delay := max(exponentialWait(base, limit, failures), floor)
 	// 지원 범위 안에서 jitter를 뽑아 상한까지 간 차량의 재시도도 흩는다.
-	low := float64(delay) * (1 - checkInJitter)
+	low := max(float64(floor), float64(delay)*(1-checkInJitter))
 	high := min(float64(limit), float64(delay)*(1+checkInJitter))
 	m.rngMu.Lock()
 	wait := low + (high-low)*m.rng.Float64()

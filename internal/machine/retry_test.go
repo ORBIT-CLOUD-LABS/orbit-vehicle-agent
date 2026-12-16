@@ -24,16 +24,18 @@ func TestExponentialWait(t *testing.T) {
 	assert.Equal(t, time.Duration(math.MaxInt64), exponentialWait(math.MaxInt64/2+1, math.MaxInt64, 2))
 }
 
-func TestRetryDelay_JitterRespectsCap(t *testing.T) {
+func TestRetryDelay_JitterRespectsRetryAfterAndCap(t *testing.T) {
 	const limit = 5 * time.Minute
 	m := &Machine{retryBackoffMax: limit, rng: rand.New(rand.NewPCG(1, 2))}
-	first := m.retryDelay(30*time.Second, 7)
+	const floor = 4 * time.Minute
+	first := m.retryDelay(30*time.Second, 7, floor)
 	var varied bool
 	for range 32 {
-		wait := m.retryDelay(30*time.Second, 7)
-		assert.GreaterOrEqual(t, wait, 4*time.Minute)
+		wait := m.retryDelay(30*time.Second, 7, floor)
+		assert.GreaterOrEqual(t, wait, floor)
 		assert.LessOrEqual(t, wait, limit)
 		varied = varied || wait != first
 	}
 	assert.True(t, varied)
+	assert.Equal(t, limit, m.retryDelay(30*time.Second, 1, time.Hour))
 }
