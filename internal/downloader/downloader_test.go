@@ -307,6 +307,11 @@ func TestDownloader_Download_Resume(t *testing.T) {
 			default:
 				require.NoError(t, err)
 				assert.Equal(t, sha256Hex(tt.content), result.SHA256)
+				if tt.contentRange == "" {
+					assert.Zero(t, result.ResumedFrom)
+				} else {
+					assert.Equal(t, int64(offset), result.ResumedFrom)
+				}
 				written, err := os.ReadFile(result.Path)
 				require.NoError(t, err)
 				assert.Equal(t, tt.content, written)
@@ -373,6 +378,7 @@ func TestDownloader_Download_RangeNotSatisfiable(t *testing.T) {
 			}
 			require.NoError(t, err)
 			assert.Equal(t, sha, result.SHA256)
+			assert.Zero(t, result.ResumedFrom)
 			written, err := os.ReadFile(result.Path)
 			require.NoError(t, err)
 			assert.Equal(t, content, written)

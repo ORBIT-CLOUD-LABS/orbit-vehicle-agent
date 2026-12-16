@@ -87,6 +87,7 @@ func (m *Machine) downloadFromEdges(ctx context.Context, manifest *otaclient.Man
 				zap.Int64("campaignId", manifest.CampaignID),
 				optionalString("edgeId", edge.edgeID),
 				zap.Int64("fileSize", result.Size),
+				zap.Int64("resumedFrom", result.ResumedFrom),
 				zap.Duration("duration", time.Since(start)),
 			)
 		}

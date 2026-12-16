@@ -51,7 +51,7 @@ git push origin v1.0.0
 | `vehicle registered` | 등록·재등록 성공 | `register` | `currentVersion`, `requestId` |
 | `manifest received` | 매니페스트 수신 (다운로드 중 다시 받을 때 포함) | `manifest` | `campaignId`, `targetVersion`, `fileSize`, `edgeId`, `fallbackEdgeCount`, `requestId` |
 | `state changed` | 상태 전이 (`IDLE`·`DOWNLOADING`·`INSTALLING`) | 들어가는 단계 | `from`, `to`, `campaignId`, `targetVersion`, `edgeId` |
-| `download completed` | 펌웨어 다운로드 완료 | `download` | `campaignId`, `edgeId`, `fileSize`, `duration`(초) |
+| `download completed` | 펌웨어 다운로드 완료 | `download` | `campaignId`, `edgeId`, `fileSize`, `resumedFrom`(시작 바이트 위치, 처음부터 받으면 0), `duration`(초) |
 | `firmware signature verified` | 펌웨어 서명 검증 통과 | `verify` | `campaignId`, `targetVersion`, `keyId` |
 | `update finished` | 업데이트 결과 저장 | 결과가 정해진 단계 | `campaignId`, `result`, `failureReason`, `edgeId` |
 | `update result reported` | 체크인으로 결과 보고 뒤 지움 | `report` | `campaignId`, `requestId` |
