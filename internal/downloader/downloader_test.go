@@ -238,7 +238,8 @@ func TestDownloader_Download_IdleTimeout_SlowBodyKeepsGoing(t *testing.T) {
 		idleTimeout = 100 * time.Millisecond
 		chunkDelay  = 20 * time.Millisecond
 	)
-	content := []byte("firmware-image-bytes")
+	// 1바이트씩 보내 전체 시간(8 × chunkDelay)이 idleTimeout을 넘게 한다.
+	content := []byte("firmware")
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		for _, b := range content {
 			time.Sleep(chunkDelay)
