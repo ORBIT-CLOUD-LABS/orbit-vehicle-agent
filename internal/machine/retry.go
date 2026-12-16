@@ -1,0 +1,115 @@
+package machine
+
+import (
+	"context"
+	"errors"
+	"io"
+	"math"
+	"net"
+	"net/http"
+	"time"
+
+	"go.uber.org/zap"
+
+	"github.com/ORBIT-CLOUD-LABS/orbit-vehicle-agent/internal/otaclient"
+)
+
+const defaultRetryBackoffMax = 5 * time.Minute
+
+type retryBackoff struct {
+	failures int
+	next     time.Time
+}
+
+// WithRetryBackoffMax는 OTA 요청 실패 뒤 대기 시간의 상한을 정한다.
+// 기본 요청 간격이 더 길면 그 간격을 상한으로 쓴다. 0 이하는 기본값(5분)을 사용한다.
+// Retry-After를 따를 때는 jitter를 더해 상한을 최대 20% 넘을 수 있다.
+func WithRetryBackoffMax(limit time.Duration) Option {
+	return func(m *Machine) {
+		if limit > 0 {
+			m.retryBackoffMax = limit
+		}
+	}
+}
+
+func (m *Machine) checkInRetryWait() time.Duration {
+	return max(0, time.Until(m.checkInRetry.next))
+}
+
+func (m *Machine) retryCheckIn(message string, err error) time.Duration {
+	if !isRetryableCheckIn(err) {
+		m.checkInRetry = retryBackoff{}
+		m.logger.Warn(message, stepCheckIn.field(), zap.Error(err))
+		return m.jittered(m.checkInInterval)
+	}
+	return m.scheduleRetry(&m.checkInRetry, m.checkInInterval, stepCheckIn, message, err)
+}
+
+func (m *Machine) retryManifest(ctx context.Context, base time.Duration, message string, err error) {
+	if ctx.Err() == nil {
+		m.scheduleRetry(&m.manifestRetry, base, stepManifest, message, err)
+	}
+}
+
+func (m *Machine) scheduleRetry(retry *retryBackoff, base time.Duration, at step, message string, err error) time.Duration {
+	retry.failures++
+	var retryAfter time.Duration
+	var apiErr *otaclient.APIError
+	if errors.As(err, &apiErr) {
+		retryAfter = apiErr.RetryAfter
+	}
+	wait := m.retryDelay(base, retry.failures, retryAfter)
+	retry.next = time.Now().Add(wait)
+	m.logger.Warn(message, at.field(), zap.Error(err),
+		zap.Int("consecutive_failures", retry.failures), zap.Duration("next_wait", wait),
+	)
+	return wait
+}
+
+func (m *Machine) retryDelay(base time.Duration, failures int, retryAfter time.Duration) time.Duration {
+	return m.retryDelayWithin(base, max(m.retryBackoffMax, base), failures, retryAfter)
+}
+
+func (m *Machine) retryDelayWithin(base, limit time.Duration, failures int, retryAfter time.Duration) time.Duration {
+	floor := min(retryAfter, limit)
+	delay := max(exponentialWait(base, limit, failures), floor)
+	// Retry-After보다 일찍 재시도하지 않으면서 같은 값을 받은 차량들도 흩어지도록,
+	// Retry-After 위로는 상한을 넘더라도 jitter 폭을 남긴다.
+	low := max(float64(floor), float64(delay)*(1-checkInJitter))
+	ceiling := max(float64(limit), float64(floor)*(1+checkInJitter))
+	high := min(ceiling, float64(delay)*(1+checkInJitter))
+	m.rngMu.Lock()
+	wait := low + (high-low)*m.rng.Float64()
+	m.rngMu.Unlock()
+	if wait >= math.MaxInt64 {
+		return math.MaxInt64
+	}
+	return time.Duration(wait)
+}
+
+func exponentialWait(base, limit time.Duration, failures int) time.Duration {
+	if base <= 0 || failures <= 0 {
+		return 0
+	}
+	wait := min(base, limit)
+	for i := 1; i < failures && wait < limit; i++ {
+		if wait > limit/2 {
+			return limit
+		}
+		wait *= 2
+	}
+	return wait
+}
+
+func isRetryableCheckIn(err error) bool {
+	var apiErr *otaclient.APIError
+	if errors.As(err, &apiErr) {
+		return isRetryableOTAStatus(apiErr.StatusCode)
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF)
+}
+
+func isRetryableOTAStatus(status int) bool {
+	return status == http.StatusTooManyRequests || (status >= http.StatusInternalServerError && status < 600)
+}

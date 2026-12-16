@@ -40,6 +40,7 @@ type Config struct {
 	EnrollmentKey   string
 	OTAServerURL    string
 	CheckInInterval time.Duration
+	RetryBackoffMax time.Duration // 0이면 상태 머신 기본값을 쓴다.
 	DataDir         string
 	InitialVersion  string
 	// InstallDelay는 펌웨어 설치에 걸리게 할 시간이다. 실제 기기가 펌웨어를
@@ -50,6 +51,10 @@ type Config struct {
 	WanderRadiusKM float64
 	RouteSpeedKMH  float64
 	RoamSpeedKMH   float64
+
+	// 시작 등록 재시도 값이 0이면 상태 머신 기본값을 쓴다.
+	RegistrationRetryInitial time.Duration
+	RegistrationRetryMax     time.Duration
 }
 
 // Load는 getenv로 환경 변수를 읽어 검증한 Config를 반환합니다.
@@ -104,6 +109,18 @@ func Load(getenv func(string) string) (Config, error) {
 	if err != nil {
 		return Config{}, fmt.Errorf("CHECKIN_INTERVAL %q: %w", checkInIntervalRaw, err)
 	}
+	retryBackoffMax, err := loadOptionalPositiveSeconds(getenv, "OTA_RETRY_BACKOFF_MAX_SECONDS")
+	if err != nil {
+		return Config{}, err
+	}
+	registrationRetryInitial, err := loadOptionalPositiveSeconds(getenv, "REGISTRATION_RETRY_INITIAL_SECONDS")
+	if err != nil {
+		return Config{}, err
+	}
+	registrationRetryMax, err := loadOptionalPositiveSeconds(getenv, "REGISTRATION_RETRY_MAX_SECONDS")
+	if err != nil {
+		return Config{}, err
+	}
 
 	dataDir, err := requireEnv(getenv, "DATA_DIR")
 	if err != nil {
@@ -137,10 +154,14 @@ func Load(getenv func(string) string) (Config, error) {
 		EnrollmentKey:   enrollmentKey,
 		OTAServerURL:    otaServerURL,
 		CheckInInterval: checkInInterval,
+		RetryBackoffMax: retryBackoffMax,
 		DataDir:         dataDir,
 		InitialVersion:  initialVersion,
 		InstallDelay:    installDelay,
 		Location:        coordinates,
+
+		RegistrationRetryInitial: registrationRetryInitial,
+		RegistrationRetryMax:     registrationRetryMax,
 	}
 	if err := cfg.loadLocationMode(getenv); err != nil {
 		return Config{}, err
@@ -260,6 +281,18 @@ func parsePositiveSeconds(raw string) (time.Duration, error) {
 	return d, nil
 }
 
+func loadOptionalPositiveSeconds(getenv func(string) string, key string) (time.Duration, error) {
+	raw := getenv(key)
+	if raw == "" {
+		return 0, nil
+	}
+	value, err := parsePositiveSeconds(raw)
+	if err != nil {
+		return 0, fmt.Errorf("%s %q: %w", key, raw, err)
+	}
+	return value, nil
+}
+
 func parseNonNegativeSeconds(raw string) (time.Duration, error) {
 	seconds, err := strconv.Atoi(raw)
 	if err != nil {
@@ -267,6 +300,9 @@ func parseNonNegativeSeconds(raw string) (time.Duration, error) {
 	}
 	if seconds < 0 {
 		return 0, fmt.Errorf("음수일 수 없습니다., %d", seconds)
+	}
+	if int64(seconds) > math.MaxInt64/int64(time.Second) {
+		return 0, fmt.Errorf("duration exceeds the supported range")
 	}
 	return time.Duration(seconds) * time.Second, nil
 }

@@ -45,6 +45,9 @@ func TestLoad_Valid(t *testing.T) {
 	assert.Equal(t, "enrollment-secret", cfg.EnrollmentKey)
 	assert.Equal(t, "https://ota.orbit.internal", cfg.OTAServerURL)
 	assert.Equal(t, 30*time.Second, cfg.CheckInInterval)
+	assert.Zero(t, cfg.RetryBackoffMax)
+	assert.Zero(t, cfg.RegistrationRetryInitial)
+	assert.Zero(t, cfg.RegistrationRetryMax)
 	assert.Equal(t, "/data", cfg.DataDir)
 	assert.Equal(t, "1.0.0", cfg.InitialVersion)
 }
@@ -151,6 +154,57 @@ func TestLoad_InvalidCheckInInterval(t *testing.T) {
 			_, err := config.Load(getenvFunc(env))
 
 			require.Error(t, err)
+		})
+	}
+}
+
+func TestLoad_RetryBackoffMax(t *testing.T) {
+	tests := []struct {
+		value string
+		want  time.Duration
+	}{
+		{"120", 120 * time.Second},
+		{"0", 0}, {"-10", 0}, {"1.5", 0}, {"9223372037", 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.value, func(t *testing.T) {
+			env := validEnv()
+			env["OTA_RETRY_BACKOFF_MAX_SECONDS"] = tt.value
+			cfg, err := config.Load(getenvFunc(env))
+			if tt.want == 0 {
+				require.ErrorContains(t, err, "OTA_RETRY_BACKOFF_MAX_SECONDS")
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, cfg.RetryBackoffMax)
+		})
+	}
+}
+
+func TestLoad_RegistrationRetry(t *testing.T) {
+	tests := []struct {
+		initial, limit string
+		invalidKey     string
+	}{
+		{initial: "2", limit: "15"},
+		{initial: "0", invalidKey: "REGISTRATION_RETRY_INITIAL_SECONDS"},
+		{initial: "-1", invalidKey: "REGISTRATION_RETRY_INITIAL_SECONDS"},
+		{limit: "1.5", invalidKey: "REGISTRATION_RETRY_MAX_SECONDS"},
+		{limit: "9223372037", invalidKey: "REGISTRATION_RETRY_MAX_SECONDS"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.initial+"/"+tt.limit, func(t *testing.T) {
+			env := validEnv()
+			env["REGISTRATION_RETRY_INITIAL_SECONDS"] = tt.initial
+			env["REGISTRATION_RETRY_MAX_SECONDS"] = tt.limit
+			cfg, err := config.Load(getenvFunc(env))
+			if tt.invalidKey != "" {
+				require.ErrorContains(t, err, tt.invalidKey)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, 2*time.Second, cfg.RegistrationRetryInitial)
+			assert.Equal(t, 15*time.Second, cfg.RegistrationRetryMax)
 		})
 	}
 }

@@ -4,8 +4,6 @@ import (
 	"context"
 	"time"
 
-	"go.uber.org/zap"
-
 	"github.com/ORBIT-CLOUD-LABS/orbit-vehicle-agent/internal/state"
 )
 
@@ -52,12 +50,13 @@ func (m *Machine) withCheckInsDuringUpdate(ctx context.Context, firstWait time.D
 	<-done
 }
 
-// checkInDuringUpdate는 ctx가 취소될 때까지 wait마다 체크인한다. 결과는
-// 업데이트가 끝난 뒤 메인 루프의 체크인에서 보고하므로 lastUpdate를 보내지
-// 않는다. 서버는 결과를 받기 전까지 같은 캠페인을 계속 대상으로 응답하므로
-// updateTarget은 무시하고 다음 간격만 쓴다. 진행 상태는 업데이트 goroutine이
-// 마지막으로 저장한 상태를 보낸다.
+// checkInDuringUpdate는 ctx가 취소될 때까지 wait에 jitter를 섞은 간격마다
+// 체크인한다. 결과는 업데이트가 끝난 뒤 메인 루프의 체크인에서 보고하므로
+// lastUpdate를 보내지 않는다. 서버는 결과를 받기 전까지 같은 캠페인을 계속
+// 대상으로 응답하므로 updateTarget은 무시하고 다음 간격만 쓴다. 진행 상태는
+// 업데이트 goroutine이 마지막으로 저장한 상태를 보낸다.
 func (m *Machine) checkInDuringUpdate(ctx context.Context, currentVersion string, wait time.Duration) {
+	wait = m.jittered(wait)
 	for {
 		select {
 		case <-ctx.Done():
@@ -70,10 +69,10 @@ func (m *Machine) checkInDuringUpdate(ctx context.Context, currentVersion string
 			if ctx.Err() != nil {
 				return
 			}
-			m.logger.Warn("check-in during update failed, retrying next cycle", stepCheckIn.field(), zap.Error(err))
-			wait = m.checkInInterval
+			wait = m.retryCheckIn("check-in during update failed, retrying next cycle", err)
 			continue
 		}
-		wait = m.nextCheckIn(resp)
+		m.checkInRetry = retryBackoff{}
+		wait = m.jittered(m.nextCheckIn(resp))
 	}
 }

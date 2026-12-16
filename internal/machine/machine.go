@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	mathrand "math/rand/v2"
 	"sync"
 	"time"
 
@@ -81,7 +82,16 @@ type Machine struct {
 	enrollmentKey string
 
 	checkInInterval time.Duration
-	locator         Locator
+	retryBackoffMax time.Duration
+
+	registrationRetryInitial time.Duration
+	registrationRetryMax     time.Duration
+
+	// 체크인 재시도 상태는 메인 루프와 업데이트 중 체크인이 번갈아 쓴다.
+	// withCheckInsDuringUpdate가 체크인 goroutine을 기다린 뒤 제어를 돌려준다.
+	checkInRetry  retryBackoff
+	manifestRetry retryBackoff
+	locator       Locator
 	// skipCheckInsDuringUpdate는 업데이트 중 체크인을 끈다. 체크인 순서를 정해
 	// 두고 검증하는 테스트만 쓴다 (export_test.go).
 	skipCheckInsDuringUpdate bool
@@ -95,6 +105,11 @@ type Machine struct {
 	// 바꾸고, 업데이트 중 체크인 goroutine이 체크인마다 읽는다.
 	progressMu sync.Mutex
 	progress   updateProgress
+
+	// rngMu는 rng를 보호한다. 메인 루프와 업데이트 중 체크인 goroutine이 다음
+	// 체크인까지 기다릴 시간을 정할 때 함께 쓴다.
+	rngMu sync.Mutex
+	rng   *mathrand.Rand
 
 	// snap은 마지막으로 저장한 상태다. 바꿀 때는 setSnap을 쓴다.
 	snap                 state.Snapshot
@@ -136,6 +151,11 @@ func New(ota OTAClient, dl Downloader, inst Installer, store StateStore, verifie
 		identity:        identity,
 		enrollmentKey:   enrollmentKey,
 		checkInInterval: defaultCheckInInterval,
+		retryBackoffMax: defaultRetryBackoffMax,
+		rng:             newRand(),
+
+		registrationRetryInitial: defaultRegistrationRetryInitial,
+		registrationRetryMax:     defaultRegistrationRetryMax,
 	}
 	for _, opt := range opts {
 		opt(m)
@@ -147,8 +167,8 @@ func New(ota OTAClient, dl Downloader, inst Installer, store StateStore, verifie
 // 이어서 하고, ctx가 취소될 때까지 체크인을 반복한다. initialVersion은 아직
 // 저장된 상태가 없는 첫 실행의 버전이다.
 //
-// Run은 시작 자체를 못 할 때만 에러를 반환한다(상태 로드나 최초 등록 실패.
-// flow.md ③: 등록 키가 틀리면 차량은 시작 실패로 끝난다). 루프가 돌기
+// Run은 일시적인 시작 등록 실패를 재시도한다. 상태를 읽지 못하거나 등록 키가
+// 틀리는 등 시작을 계속할 수 없으면 에러를 반환한다. 루프가 돌기
 // 시작한 뒤에는 한 주기 안의 실패를 반환하지 않고 로그로 남긴 뒤 다음
 // 체크인에서 재시도한다. 이슈 #12에서 정한 재시도 정책("이번 시도 실패 →
 // 다음 주기에 재시도")을 따른다.
@@ -159,24 +179,25 @@ func (m *Machine) Run(ctx context.Context, initialVersion string) error {
 	}
 	m.setSnap(snap)
 	m.loggedSignatureSkips = make(map[int64]struct{})
+	m.checkInRetry = retryBackoff{}
+	m.manifestRetry = retryBackoff{}
 
-	if err := m.register(ctx, m.snap.CurrentVersion); err != nil {
+	if err := m.registerAtStartup(ctx, m.snap.CurrentVersion); err != nil {
 		return fmt.Errorf("register vehicle: %w", err)
 	}
 
 	m.resume(ctx)
 
-	for {
+	for wait := m.checkInRetryWait(); ; wait = m.tick(ctx) {
+		if wait > 0 {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(wait):
+			}
+		}
 		if err := ctx.Err(); err != nil {
 			return err
-		}
-
-		nextCheckIn := m.tick(ctx)
-
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(nextCheckIn):
 		}
 	}
 }
@@ -191,7 +212,7 @@ func (m *Machine) resume(ctx context.Context) {
 	case state.StatusDownloading:
 		campaignID := m.snap.PendingUpdate.CampaignID
 		m.withCheckInsDuringUpdate(ctx, m.checkInInterval, func(ctx context.Context) {
-			m.performUpdate(ctx, campaignID)
+			m.performUpdate(ctx, campaignID, m.checkInInterval)
 		})
 	case state.StatusInstalling:
 		m.withCheckInsDuringUpdate(ctx, m.checkInInterval, m.resumeInstall)
@@ -200,16 +221,19 @@ func (m *Machine) resume(ctx context.Context) {
 
 // tick은 체크인 한 주기를 실행한다. 현재 버전과 보고할 결과를 보내고, 업데이트
 // 대상이면 다음 tick 전에 업데이트를 수행한다. 업데이트하는 동안에는 따로
-// 체크인을 이어 간다. 다음 tick까지 기다릴 시간을 반환한다.
+// 체크인을 이어 간다. jitter를 적용한 다음 대기 시간을 반환한다.
 //
 // tick은 업데이트 밖에서 체크인하므로 진행 상태는 늘 IDLE로 보낸다. 일시적
 // 실패로 DOWNLOADING이 저장된 채 멈췄어도 지금 업데이트하는 것은 아니다.
 func (m *Machine) tick(ctx context.Context) time.Duration {
 	resp, requestID, err := m.checkIn(ctx, m.snap.CurrentVersion, m.snap.LastUpdate, updateProgress{status: state.StatusIdle})
 	if err != nil {
-		m.logger.Warn("check-in failed, retrying next cycle", stepCheckIn.field(), zap.Error(err))
-		return m.checkInInterval
+		if ctx.Err() != nil {
+			return 0
+		}
+		return m.retryCheckIn("check-in failed, retrying next cycle", err)
 	}
+	m.checkInRetry = retryBackoff{}
 
 	if reported := m.snap.LastUpdate; reported != nil {
 		cleared := m.snap
@@ -224,12 +248,14 @@ func (m *Machine) tick(ctx context.Context) time.Duration {
 	}
 
 	next := m.nextCheckIn(resp)
-	if resp.UpdateTarget {
+	if !resp.UpdateTarget {
+		m.manifestRetry = retryBackoff{}
+	} else if !time.Now().Before(m.manifestRetry.next) {
 		m.withCheckInsDuringUpdate(ctx, next, func(ctx context.Context) {
-			m.performUpdate(ctx, resp.CampaignID)
+			m.performUpdate(ctx, resp.CampaignID, next)
 		})
 	}
-	return next
+	return max(m.jittered(next), m.checkInRetryWait())
 }
 
 // nextCheckIn은 체크인 응답에서 다음 체크인까지 기다릴 시간을 정한다. 서버가
@@ -245,8 +271,8 @@ func (m *Machine) nextCheckIn(resp otaclient.CheckInResponse) time.Duration {
 // 설치한다. DOWNLOADING/INSTALLING 전이는 해당 동작 전에 먼저 저장한다
 // (이슈 #12: "상태 전이는 다음 상태를 먼저 저장한 뒤 동작합니다"). 도중의
 // 실패는 결과로 기록하고 IDLE로 돌아간다. 일시적 실패는 상태를 바꾸지 않아
-// 다음 체크인 주기에 처음부터 다시 시도한다.
-func (m *Machine) performUpdate(ctx context.Context, campaignID int64) {
+// 매니페스트 대기 시간이 지난 뒤 다음 체크인 주기에 다시 시도한다.
+func (m *Machine) performUpdate(ctx context.Context, campaignID int64, retryBase time.Duration) {
 	if rejection, rejected := m.snap.SignatureRejections[campaignID]; rejected &&
 		(rejection.MissingKeyID == "" || !m.verifier.HasKey(rejection.MissingKeyID)) {
 		if _, logged := m.loggedSignatureSkips[campaignID]; !logged {
@@ -266,7 +292,7 @@ func (m *Machine) performUpdate(ctx context.Context, campaignID int64) {
 		m.backToIdle(ctx)
 		return
 	case manifestError:
-		m.logger.Warn("fetch manifest failed, retrying next cycle", stepManifest.field(), zap.Error(err))
+		m.retryManifest(ctx, retryBase, "fetch manifest failed, retrying next cycle", err)
 		return
 	}
 
@@ -284,7 +310,7 @@ func (m *Machine) performUpdate(ctx context.Context, campaignID int64) {
 			return
 		}
 		if errors.Is(dlErr, errAbortManifestError) {
-			m.logger.Warn("refresh manifest failed, retrying next cycle", stepManifest.field(), zap.Error(dlErr))
+			m.retryManifest(ctx, retryBase, "refresh manifest failed, retrying next cycle", dlErr)
 			return
 		}
 		m.recordFailure(ctx, manifest.CampaignID, result.edgeID, downloadFailureReason(dlErr), dlErr.Error())
@@ -353,6 +379,7 @@ const (
 func (m *Machine) fetchManifest(ctx context.Context, campaignID int64) (otaclient.Manifest, manifestOutcome, error) {
 	manifest, requestID, err := m.getManifest(ctx, campaignID)
 	if err == nil {
+		m.manifestRetry = retryBackoff{}
 		m.logManifest(manifest, requestID)
 		return manifest, manifestOK, nil
 	}
@@ -361,6 +388,7 @@ func (m *Machine) fetchManifest(ctx context.Context, campaignID int64) (otaclien
 	if errors.As(err, &apiErr) {
 		switch apiErr.Code {
 		case otaclient.CodeCampaignNotFound, otaclient.CodeNotUpdateTarget, otaclient.CodeCampaignInactive, otaclient.CodeCampaignPaused:
+			m.manifestRetry = retryBackoff{}
 			return otaclient.Manifest{}, manifestNotTarget, nil
 		}
 	}

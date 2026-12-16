@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -274,6 +275,54 @@ func TestMachine_Run_UnauthorizedDuringUpdate_ReregistersOnce(t *testing.T) {
 	assert.Equal(t, []string{"tok-1", "tok-2"}, ota.manifestTokens)
 	assert.Equal(t, []string{"tok-1", "tok-1", "tok-2"}, ota.checkInTokens[:3])
 	assert.Equal(t, []int64{1}, dl.calls)
+}
+
+// 이슈 #87: 업데이트 중 체크인도 첫 체크인, 성공 뒤, 실패 뒤 모두 기다릴
+// 시간에 주입한 생성기로 jitter를 섞는다.
+func TestMachine_Run_JittersWaitBetweenCheckInsDuringUpdate(t *testing.T) {
+	tests := []struct {
+		name        string
+		checkInErrs []error
+	}{
+		{name: "성공 응답"},
+		{name: "체크인 실패", checkInErrs: []error{nil, errBoom}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			ota := &fakeOTA{
+				registerResponses: []otaclient.RegisterResponse{{VehicleToken: "tok-1"}},
+				respondCheckIn:    targetUntilUpdated,
+				checkInErrs:       tt.checkInErrs,
+				manifestResponses: []otaclient.Manifest{{CampaignID: 1, TargetVersion: "1.1.0", FileSize: 10, SHA256: "abc", DownloadURL: "https://cdn.example/cmp-1"}},
+			}
+			const checkInsBeforeInstallEnds = 4 // 메인 체크인 1번 + 업데이트 중 체크인 3번
+			ota.onCheckIn = func(i int) {
+				if i >= checkInsBeforeInstallEnds {
+					cancel()
+				}
+			}
+
+			dl := &fakeDownloader{results: []downloader.Result{{Path: "/data/downloads/1.bin", Size: 10}}}
+			inst := &fakeInstaller{
+				results:   []installer.Result{{Path: "/data/firmware/current.bin"}},
+				onInstall: waitForCheckIns(t, ota, checkInsBeforeInstallEnds),
+			}
+			store := &fakeStore{load: state.Snapshot{VehicleID: "v1", Status: state.StatusIdle, CurrentVersion: "1.0.0"}}
+			m := machine.New(ota, dl, inst, store, &fakeSignatureVerifier{}, zap.NewNop(), testIdentity, "enroll-key",
+				machine.WithCheckInInterval(jitterTestInterval),
+				machine.WithRandSource(fixedSource(math.MaxUint64)))
+
+			err := runMachine(t, m, ctx, "1.0.0")
+			require.ErrorIs(t, err, context.Canceled)
+
+			require.GreaterOrEqual(t, len(ota.checkInTimes), checkInsBeforeInstallEnds)
+			assertCheckInGapsAtLeast(t, ota.checkInTimes[:checkInsBeforeInstallEnds], longestJitteredWait)
+		})
+	}
 }
 
 // targetUntilUpdated는 서버처럼 응답한다. 차량이 1.1.0이 되기 전까지는

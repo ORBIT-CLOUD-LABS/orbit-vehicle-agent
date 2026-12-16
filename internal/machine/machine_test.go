@@ -3,6 +3,8 @@ package machine_test
 import (
 	"context"
 	"errors"
+	"math"
+	"net/http"
 	"testing"
 	"time"
 
@@ -518,8 +520,8 @@ func TestMachine_Run_CDNRejectsURL_RefetchesManifestAndRetriesDownload(t *testin
 	assert.Equal(t, "1.2.0", final.CurrentVersion)
 }
 
-// 재시작 복구: DOWNLOADING 상태였으면 매니페스트를 다시 요청해 처음부터 다운로드한다.
-func TestMachine_Run_RestartRecovery_Downloading_RefetchesManifestAndRestartsDownload(t *testing.T) {
+// 재시작 복구: DOWNLOADING 상태였으면 매니페스트를 다시 요청해 다운로드를 재개한다.
+func TestMachine_Run_RestartRecovery_Downloading_RefetchesManifest(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -620,17 +622,31 @@ func TestMachine_Run_GetManifestUnauthorized_ReregistersAndRetries(t *testing.T)
 	assert.Equal(t, state.ResultSucceeded, final.LastUpdate.Result)
 }
 
-// flow.md ③: 등록(최초) 실패는 재시도 없이 시작 실패로 끝난다.
+// flow.md ③: 등록 키나 요청이 거부되면 재시도 없이 시작 실패로 끝난다.
 func TestMachine_Run_InitialRegistrationFailure_ReturnsErrorWithoutRetry(t *testing.T) {
-	ota := &fakeOTA{
-		registerErrs: []error{&otaclient.APIError{StatusCode: 401, Code: otaclient.CodeInvalidEnrollmentKey}},
+	tests := []struct {
+		name   string
+		apiErr *otaclient.APIError
+	}{
+		{"잘못된 등록 키", &otaclient.APIError{StatusCode: http.StatusUnauthorized, Code: otaclient.CodeInvalidEnrollmentKey}},
+		{"접근 거부", &otaclient.APIError{StatusCode: http.StatusForbidden}},
+		{"잘못된 요청", &otaclient.APIError{StatusCode: http.StatusBadRequest}},
 	}
-	store := &fakeStore{load: state.Snapshot{VehicleID: "v1", Status: state.StatusIdle, CurrentVersion: "1.0.0"}}
-	m := machine.New(ota, &fakeDownloader{}, &fakeInstaller{}, store, &fakeSignatureVerifier{}, zap.NewNop(), testIdentity, "wrong-key")
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ota := &fakeOTA{registerErrs: []error{tt.apiErr}}
+			store := &fakeStore{load: state.Snapshot{VehicleID: "v1", Status: state.StatusIdle, CurrentVersion: "1.0.0"}}
+			m := machine.New(ota, &fakeDownloader{}, &fakeInstaller{}, store, &fakeSignatureVerifier{}, zap.NewNop(), testIdentity, "wrong-key")
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
 
-	err := runMachine(t, m, context.Background(), "1.0.0")
-	require.Error(t, err)
-	assert.Empty(t, ota.checkInCalls, "등록에 실패하면 체크인 루프를 시작하지 않아야 한다")
+			err := runMachine(t, m, ctx, "1.0.0")
+
+			require.ErrorIs(t, err, tt.apiErr)
+			assert.Len(t, ota.registerCalls, 1)
+			assert.Empty(t, ota.checkInCalls)
+		})
+	}
 }
 
 // 재시도 정책(이슈 #12): 체크인 자체가 실패하면 실패 사유를 저장하지 않고
@@ -705,6 +721,63 @@ func TestMachine_Run_WithCheckInInterval_OverridesDefaultInterval(t *testing.T) 
 	err := runMachine(t, m, ctx, "1.0.0")
 	require.ErrorIs(t, err, context.Canceled)
 	assert.Len(t, ota.checkInCalls, 2)
+}
+
+// jitterTestInterval은 jitter 적용을 검증하는 테스트의 체크인 간격이다.
+// longestJitteredWait은 생성기를 fixedSource(math.MaxUint64)로 고정했을 때의
+// 대기 시간이다. jitter 없이 기다리면 체크인 사이 간격이 이보다 짧다.
+const (
+	jitterTestInterval  = 50 * time.Millisecond
+	longestJitteredWait = jitterTestInterval * 6 / 5
+)
+
+// assertCheckInGapsAtLeast는 times의 연이은 체크인 사이 간격이 모두 atLeast
+// 이상인지 확인한다. 타이머는 정한 시간보다 일찍 끝나지 않으므로 아래쪽
+// 경계만 검사한다.
+func assertCheckInGapsAtLeast(t *testing.T, times []time.Time, atLeast time.Duration) {
+	t.Helper()
+	for i := 1; i < len(times); i++ {
+		assert.GreaterOrEqual(t, times[i].Sub(times[i-1]), atLeast, "체크인 %d와 %d 사이 간격", i-1, i)
+	}
+}
+
+// 이슈 #87: 메인 루프는 체크인이 성공하든 실패하든 다음 체크인까지 기다릴
+// 시간에 주입한 생성기로 jitter를 섞는다.
+func TestMachine_Run_JittersWaitBeforeNextCheckIn(t *testing.T) {
+	tests := []struct {
+		name        string
+		checkInErrs []error
+	}{
+		{name: "성공 응답"},
+		{name: "체크인 실패", checkInErrs: []error{errBoom}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			ota := &fakeOTA{
+				registerResponses: []otaclient.RegisterResponse{{VehicleToken: "tok-1"}},
+				checkInErrs:       tt.checkInErrs,
+			}
+			ota.onCheckIn = func(call int) {
+				if call == 2 {
+					cancel()
+				}
+			}
+			store := &fakeStore{load: state.Snapshot{VehicleID: "v1", Status: state.StatusIdle, CurrentVersion: "1.0.0"}}
+			m := machine.New(ota, &fakeDownloader{}, &fakeInstaller{}, store, &fakeSignatureVerifier{}, zap.NewNop(), testIdentity, "enroll-key",
+				machine.WithCheckInInterval(jitterTestInterval),
+				machine.WithRandSource(fixedSource(math.MaxUint64)))
+
+			err := runMachine(t, m, ctx, "1.0.0")
+			require.ErrorIs(t, err, context.Canceled)
+
+			require.Len(t, ota.checkInTimes, 3)
+			assertCheckInGapsAtLeast(t, ota.checkInTimes, longestJitteredWait)
+		})
+	}
 }
 
 // 부하 시험에서 차량 흐름을 로그로 따라갈 수 있게, 업데이트 한 번의 등록부터

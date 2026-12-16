@@ -94,7 +94,7 @@ func runWithVerifier(ctx context.Context, logger *zap.Logger, verifier machine.S
 func assemble(cfg config.Config, logger *zap.Logger, verifier machine.SignatureVerifier) *machine.Machine {
 	store := state.NewStore(cfg.DataDir, cfg.VehicleID)
 	ota := otaclient.New(cfg.OTAServerURL, newOTAHTTPClient())
-	dl := downloader.New(cfg.DataDir, newCDNHTTPClient())
+	dl := downloader.New(cfg.DataDir, newCDNHTTPClient(), downloader.WithIdleTimeout(cdnBodyIdleTimeout))
 	inst := installer.New(cfg.DataDir, installer.WithDelay(cfg.InstallDelay))
 
 	identity := machine.VehicleIdentity{
@@ -105,7 +105,11 @@ func assemble(cfg config.Config, logger *zap.Logger, verifier machine.SignatureV
 		Factory:   cfg.Factory,
 	}
 
-	opts := []machine.Option{machine.WithCheckInInterval(cfg.CheckInInterval)}
+	opts := []machine.Option{
+		machine.WithCheckInInterval(cfg.CheckInInterval),
+		machine.WithRetryBackoffMax(cfg.RetryBackoffMax),
+		machine.WithRegistrationRetry(cfg.RegistrationRetryInitial, cfg.RegistrationRetryMax),
+	}
 	var locator machine.Locator
 	switch cfg.LocationMode {
 	case config.LocationWander:
@@ -136,6 +140,9 @@ const (
 	otaRequestTimeout = 30 * time.Second
 	// cdnResponseHeaderTimeout은 CDN이 응답 헤더를 보내기까지 기다리는 시간이다.
 	cdnResponseHeaderTimeout = 30 * time.Second
+	// cdnBodyIdleTimeout은 CDN 응답 본문이 1바이트도 오지 않을 때 기다리는
+	// 시간이다. 넘기면 그 요청을 끊고 다음 Edge로 넘어간다.
+	cdnBodyIdleTimeout = 30 * time.Second
 )
 
 // newOTAHTTPClient는 OTA 서버 API용 HTTP 클라이언트를 만든다. 서버가 응답하지
@@ -146,7 +153,8 @@ func newOTAHTTPClient() *http.Client {
 
 // newCDNHTTPClient는 펌웨어 다운로드용 HTTP 클라이언트를 만든다. 본문은 크기에
 // 따라 오래 걸릴 수 있어 전체 시간 제한은 두지 않고, 연결·TLS(기본 Transport)와
-// 응답 헤더 대기 시간만 제한한다.
+// 응답 헤더 대기 시간만 제한한다. 본문이 멈추는 경우는 다운로더의 유휴
+// 타임아웃(cdnBodyIdleTimeout)이 끊는다.
 func newCDNHTTPClient() *http.Client {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.ResponseHeaderTimeout = cdnResponseHeaderTimeout

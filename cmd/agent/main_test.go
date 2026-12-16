@@ -50,6 +50,43 @@ func TestRun_EndToEnd(t *testing.T) {
 	})
 }
 
+func TestRun_RecoversFromTemporaryStartupRegistrationFailure(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	var attempts, checkIns atomic.Int32
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /api/v1/vehicles/register", func(w http.ResponseWriter, r *http.Request) {
+		if attempts.Add(1) == 1 {
+			http.Error(w, "temporarily unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		writeOTASuccess(t, w, http.StatusCreated, "CREATED", otaclient.RegisterResponse{VehicleToken: "tok-1"})
+	})
+	mux.HandleFunc("POST /api/v1/vehicles/car-0001/check-in", func(w http.ResponseWriter, r *http.Request) {
+		checkIns.Add(1)
+		assert.Equal(t, "Bearer tok-1", r.Header.Get("Authorization"))
+		writeOTASuccess(t, w, http.StatusOK, "OK", otaclient.CheckInResponse{})
+		cancel()
+	})
+	server := httptest.NewServer(mux)
+	defer server.Close()
+
+	settings := map[string]string{
+		"VEHICLE_ID": "car-0001", "VEHICLE_MODEL": "model-x", "HW_VERSION": "hw-1",
+		"REGION": "kr", "FACTORY": "ulsan-1", "ENROLLMENT_KEY": "enroll-key",
+		"OTA_SERVER_URL": server.URL, "CHECKIN_INTERVAL": "1", "DATA_DIR": t.TempDir(),
+		"INITIAL_VERSION": "1.0.0", "LOCATION_MODE": "fixed", "LATITUDE": "", "LONGITUDE": "",
+		"REGISTRATION_RETRY_INITIAL_SECONDS": "1", "REGISTRATION_RETRY_MAX_SECONDS": "1",
+	}
+	for name, value := range settings {
+		t.Setenv(name, value)
+	}
+
+	require.NoError(t, run(ctx, zap.NewNop()))
+	assert.Equal(t, int32(2), attempts.Load())
+	assert.Equal(t, int32(1), checkIns.Load())
+}
+
 func testRunEndToEnd(t *testing.T, acceptsSignature bool, mode config.LocationMode, latitude, longitude string) {
 	t.Helper()
 	const (
