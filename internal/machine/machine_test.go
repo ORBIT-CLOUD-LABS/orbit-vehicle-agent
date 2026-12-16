@@ -3,6 +3,7 @@ package machine_test
 import (
 	"context"
 	"errors"
+	"math"
 	"testing"
 	"time"
 
@@ -705,6 +706,63 @@ func TestMachine_Run_WithCheckInInterval_OverridesDefaultInterval(t *testing.T) 
 	err := runMachine(t, m, ctx, "1.0.0")
 	require.ErrorIs(t, err, context.Canceled)
 	assert.Len(t, ota.checkInCalls, 2)
+}
+
+// jitterTestInterval은 jitter 적용을 검증하는 테스트의 체크인 간격이다.
+// longestJitteredWait은 생성기를 fixedSource(math.MaxUint64)로 고정했을 때의
+// 대기 시간이다. jitter 없이 기다리면 체크인 사이 간격이 이보다 짧다.
+const (
+	jitterTestInterval  = 50 * time.Millisecond
+	longestJitteredWait = jitterTestInterval * 6 / 5
+)
+
+// assertCheckInGapsAtLeast는 times의 연이은 체크인 사이 간격이 모두 atLeast
+// 이상인지 확인한다. 타이머는 정한 시간보다 일찍 끝나지 않으므로 아래쪽
+// 경계만 검사한다.
+func assertCheckInGapsAtLeast(t *testing.T, times []time.Time, atLeast time.Duration) {
+	t.Helper()
+	for i := 1; i < len(times); i++ {
+		assert.GreaterOrEqual(t, times[i].Sub(times[i-1]), atLeast, "체크인 %d와 %d 사이 간격", i-1, i)
+	}
+}
+
+// 이슈 #87: 메인 루프는 체크인이 성공하든 실패하든 다음 체크인까지 기다릴
+// 시간에 주입한 생성기로 jitter를 섞는다.
+func TestMachine_Run_JittersWaitBeforeNextCheckIn(t *testing.T) {
+	tests := []struct {
+		name        string
+		checkInErrs []error
+	}{
+		{name: "성공 응답"},
+		{name: "체크인 실패", checkInErrs: []error{errBoom}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			ota := &fakeOTA{
+				registerResponses: []otaclient.RegisterResponse{{VehicleToken: "tok-1"}},
+				checkInErrs:       tt.checkInErrs,
+			}
+			ota.onCheckIn = func(call int) {
+				if call == 2 {
+					cancel()
+				}
+			}
+			store := &fakeStore{load: state.Snapshot{VehicleID: "v1", Status: state.StatusIdle, CurrentVersion: "1.0.0"}}
+			m := machine.New(ota, &fakeDownloader{}, &fakeInstaller{}, store, &fakeSignatureVerifier{}, zap.NewNop(), testIdentity, "enroll-key",
+				machine.WithCheckInInterval(jitterTestInterval),
+				machine.WithRandSource(fixedSource(math.MaxUint64)))
+
+			err := runMachine(t, m, ctx, "1.0.0")
+			require.ErrorIs(t, err, context.Canceled)
+
+			require.Len(t, ota.checkInTimes, 3)
+			assertCheckInGapsAtLeast(t, ota.checkInTimes, longestJitteredWait)
+		})
+	}
 }
 
 // 부하 시험에서 차량 흐름을 로그로 따라갈 수 있게, 업데이트 한 번의 등록부터
