@@ -109,6 +109,11 @@ func (f *fakeOTA) checkInAt(i int) otaclient.CheckInRequest {
 	return f.checkInCalls[i]
 }
 
+// targetOf는 campaignID의 업데이트 대상이라는 체크인 응답을 만든다.
+func targetOf(campaignID int64) otaclient.CheckInResponse {
+	return otaclient.CheckInResponse{UpdateTarget: true, CampaignID: campaignID}
+}
+
 // pick은 items[i]를 반환한다. i가 범위를 넘으면 마지막 항목을, items가 비어
 // 있으면 zero value를 반환한다.
 func pick[T any](items []T, i int) T {

@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/http"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -249,49 +250,49 @@ func TestMachine_Run_DownloadBackoffAndReset(t *testing.T) {
 // 다운로드 재시도를 기다리는 동안에도 체크인은 정상 주기로 이어지고 실패 결과를
 // 보고한다. 캠페인이 바뀌거나 대상에서 빠지면 더 기다리지 않는다.
 func TestMachine_Run_DownloadBackoffDoesNotDelayCheckIns(t *testing.T) {
-	target := func(campaignID int64) otaclient.CheckInResponse {
-		return otaclient.CheckInResponse{UpdateTarget: true, CampaignID: campaignID}
-	}
-	first := target(1)
+	first := targetOf(1)
 	first.NextCheckInSeconds = 1
 	tests := []struct {
 		name          string
 		responses     []otaclient.CheckInResponse // 첫 체크인 뒤의 응답
 		wantDownloads []int64
 	}{
-		{name: "같은 캠페인이면 기다림", responses: []otaclient.CheckInResponse{target(1)}, wantDownloads: []int64{1}},
-		{name: "캠페인이 바뀌면 바로 받음", responses: []otaclient.CheckInResponse{target(1), target(2), {}}, wantDownloads: []int64{1, 2}},
-		{name: "대상에서 빠졌다 돌아오면 바로 받음", responses: []otaclient.CheckInResponse{{}, target(1), {}}, wantDownloads: []int64{1, 1}},
+		{name: "같은 캠페인이면 기다림", responses: []otaclient.CheckInResponse{targetOf(1)}, wantDownloads: []int64{1}},
+		{name: "캠페인이 바뀌면 바로 받음", responses: []otaclient.CheckInResponse{targetOf(1), targetOf(2), {}}, wantDownloads: []int64{1, 2}},
+		{name: "대상에서 빠졌다 돌아오면 바로 받음", responses: []otaclient.CheckInResponse{{}, targetOf(1), {}}, wantDownloads: []int64{1, 1}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			ctx, cancel := context.WithCancel(context.Background())
-			defer cancel()
-			ota := &fakeOTA{
-				registerResponses: []otaclient.RegisterResponse{{VehicleToken: "tok-1"}},
-				checkInResponses:  append([]otaclient.CheckInResponse{first}, tt.responses...),
-				manifestResponses: manifestsFor(tt.wantDownloads),
-				onCheckIn: func(call int) {
-					if call == 3 {
-						cancel()
-					}
-				},
-			}
-			downloadFailed := &downloader.Error{Reason: downloader.FailureDownloadFailed, Err: errBoom}
-			dl := &fakeDownloader{errs: []error{downloadFailed, nil}}
-			store := &fakeStore{load: state.Snapshot{VehicleID: "v1", Status: state.StatusIdle, CurrentVersion: "1.0.0"}}
-			// 다운로드 대기는 1.2초, 다음 체크인은 0.8초로 골라 대기 중에 체크인하게 한다.
-			src := &sequenceSource{values: []uint64{math.MaxUint64, 0}}
-			m := machine.New(ota, dl, &fakeInstaller{errs: []error{errBoom}}, store, &fakeSignatureVerifier{}, nil, testIdentity, "enroll-key",
-				fastCheckIn, machine.WithRandSource(src))
+			// 가상 시계로 돌려 1초 안팎의 대기를 실제로 기다리지 않는다.
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				ota := &fakeOTA{
+					registerResponses: []otaclient.RegisterResponse{{VehicleToken: "tok-1"}},
+					checkInResponses:  append([]otaclient.CheckInResponse{first}, tt.responses...),
+					manifestResponses: manifestsFor(tt.wantDownloads),
+					onCheckIn: func(call int) {
+						if call == 3 {
+							cancel()
+						}
+					},
+				}
+				downloadFailed := &downloader.Error{Reason: downloader.FailureDownloadFailed, Err: errBoom}
+				dl := &fakeDownloader{errs: []error{downloadFailed, nil}}
+				store := &fakeStore{load: state.Snapshot{VehicleID: "v1", Status: state.StatusIdle, CurrentVersion: "1.0.0"}}
+				// 다운로드 대기는 1.2초, 다음 체크인은 0.8초로 골라 대기 중에 체크인하게 한다.
+				src := &sequenceSource{values: []uint64{math.MaxUint64, 0}}
+				m := machine.New(ota, dl, &fakeInstaller{errs: []error{errBoom}}, store, &fakeSignatureVerifier{}, nil, testIdentity, "enroll-key",
+					fastCheckIn, machine.WithRandSource(src))
 
-			require.ErrorIs(t, runMachine(t, m, ctx, "1.0.0"), context.Canceled)
+				require.ErrorIs(t, runMachine(t, m, ctx, "1.0.0"), context.Canceled)
 
-			assert.Equal(t, tt.wantDownloads, dl.calls)
-			require.Len(t, ota.checkInCalls, 4)
-			reported := ota.checkInCalls[1].LastUpdate
-			require.NotNil(t, reported)
-			assert.Equal(t, string(state.FailureDownloadFailed), reported.FailureReason)
+				assert.Equal(t, tt.wantDownloads, dl.calls)
+				require.Len(t, ota.checkInCalls, 4)
+				reported := ota.checkInCalls[1].LastUpdate
+				require.NotNil(t, reported)
+				assert.Equal(t, string(state.FailureDownloadFailed), reported.FailureReason)
+			})
 		})
 	}
 }

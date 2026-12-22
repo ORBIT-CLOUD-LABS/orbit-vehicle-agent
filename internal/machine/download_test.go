@@ -478,9 +478,6 @@ func TestMachine_Run_ResumeAfterManifestRefresh(t *testing.T) {
 func TestMachine_Run_ResumeAfterDownloadFailure(t *testing.T) {
 	const firmware = "firmware-image"
 	const offset = 5
-	target := func(campaignID int64) otaclient.CheckInResponse {
-		return otaclient.CheckInResponse{UpdateTarget: true, CampaignID: campaignID}
-	}
 	tests := []struct {
 		name         string
 		responses    []otaclient.CheckInResponse // 실패 뒤 체크인 응답
@@ -488,10 +485,10 @@ func TestMachine_Run_ResumeAfterDownloadFailure(t *testing.T) {
 		wantCampaign int64
 		wantOffset   int
 	}{
-		{name: "같은 캠페인이면 이어받기", responses: []otaclient.CheckInResponse{target(1)}, wantCampaign: 1, wantOffset: offset},
-		{name: "Content-Range가 틀리면 처음부터 받기", responses: []otaclient.CheckInResponse{target(1)}, invalidRange: true, wantCampaign: 1},
-		{name: "캠페인이 바뀌면 처음부터 받기", responses: []otaclient.CheckInResponse{target(2)}, wantCampaign: 2},
-		{name: "대상에서 빠졌다 돌아오면 처음부터 받기", responses: []otaclient.CheckInResponse{{}, target(1)}, wantCampaign: 1},
+		{name: "같은 캠페인이면 이어받기", responses: []otaclient.CheckInResponse{targetOf(1)}, wantCampaign: 1, wantOffset: offset},
+		{name: "Content-Range가 틀리면 처음부터 받기", responses: []otaclient.CheckInResponse{targetOf(1)}, invalidRange: true, wantCampaign: 1},
+		{name: "캠페인이 바뀌면 처음부터 받기", responses: []otaclient.CheckInResponse{targetOf(2)}, wantCampaign: 2},
+		{name: "대상에서 빠졌다 돌아오면 처음부터 받기", responses: []otaclient.CheckInResponse{{}, targetOf(1)}, wantCampaign: 1},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -538,7 +535,7 @@ func TestMachine_Run_ResumeAfterDownloadFailure(t *testing.T) {
 			defer cancel()
 			ota := &fakeOTA{
 				registerResponses: []otaclient.RegisterResponse{{VehicleToken: "tok-1"}},
-				checkInResponses:  append([]otaclient.CheckInResponse{target(1)}, tt.responses...),
+				checkInResponses:  append([]otaclient.CheckInResponse{targetOf(1)}, tt.responses...),
 				manifestResponses: []otaclient.Manifest{manifest, manifest, last},
 			}
 			ota.onCheckIn = func(call int) {
