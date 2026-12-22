@@ -484,10 +484,12 @@ func TestMachine_Run_ResumeAfterDownloadFailure(t *testing.T) {
 	tests := []struct {
 		name         string
 		responses    []otaclient.CheckInResponse // 실패 뒤 체크인 응답
+		invalidRange bool                        // 두 번째 요청에 틀린 Content-Range로 응답
 		wantCampaign int64
 		wantOffset   int
 	}{
 		{name: "같은 캠페인이면 이어받기", responses: []otaclient.CheckInResponse{target(1)}, wantCampaign: 1, wantOffset: offset},
+		{name: "Content-Range가 틀리면 처음부터 받기", responses: []otaclient.CheckInResponse{target(1)}, invalidRange: true, wantCampaign: 1},
 		{name: "캠페인이 바뀌면 처음부터 받기", responses: []otaclient.CheckInResponse{target(2)}, wantCampaign: 2},
 		{name: "대상에서 빠졌다 돌아오면 처음부터 받기", responses: []otaclient.CheckInResponse{{}, target(1)}, wantCampaign: 1},
 	}
@@ -502,6 +504,11 @@ func TestMachine_Run_ResumeAfterDownloadFailure(t *testing.T) {
 					w.Header().Set("Content-Length", fmt.Sprint(len(firmware)))
 					_, _ = fmt.Fprint(w, firmware[:offset])
 				case 2: // 매니페스트를 새로 받은 뒤에도 실패해 DOWNLOAD_FAILED가 된다.
+					if tt.invalidRange {
+						w.Header().Set("Content-Range", "bytes 0-13/14")
+						w.WriteHeader(http.StatusPartialContent)
+						return
+					}
 					w.WriteHeader(http.StatusNotFound)
 				case 3:
 					if tt.wantOffset == 0 {

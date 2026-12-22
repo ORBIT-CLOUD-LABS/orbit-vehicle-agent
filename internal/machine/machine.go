@@ -321,6 +321,11 @@ func (m *Machine) performUpdate(ctx context.Context, campaignID int64, retryBase
 			return
 		}
 		m.recordFailure(ctx, manifest.CampaignID, result.edgeID, downloadFailureReason(dlErr), dlErr.Error())
+		// 범위 응답이 틀린 서버에 같은 부분 파일로 다시 요청하면 계속 실패하므로,
+		// 다음 시도에서는 처음부터 받는다.
+		if errors.Is(dlErr, downloader.ErrInvalidContentRange) {
+			m.clearDownloads(ctx)
+		}
 		m.retryDownload(ctx, manifest.CampaignID, retryBase, dlErr)
 		return
 	}
