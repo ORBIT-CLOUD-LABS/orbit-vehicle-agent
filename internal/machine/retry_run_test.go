@@ -2,9 +2,11 @@ package machine_test
 
 import (
 	"context"
+	"math"
 	"net"
 	"net/http"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -171,6 +173,137 @@ func TestMachine_Run_ManifestRefreshBacksOff(t *testing.T) {
 	assert.Equal(t, []int64{1, 1}, ota.manifestCalls)
 	assert.Empty(t, dl.calls)
 	assert.Len(t, ota.checkInCalls, 3)
+}
+
+func TestMachine_Run_DownloadBackoffAndReset(t *testing.T) {
+	const message = "download failed, retrying after backoff"
+	const us = time.Microsecond
+	downloadFailed := &downloader.Error{Reason: downloader.FailureDownloadFailed, Err: errBoom}
+	hashMismatch := &downloader.Error{Reason: downloader.FailureHashMismatch, Err: errBoom}
+	tests := []struct {
+		name         string
+		downloadErrs []error
+		campaigns    []int64 // 다운로드 순서대로 배정할 캠페인
+		wantCounts   []int
+		wantWaits    []time.Duration
+	}{
+		{
+			name:         "연속 실패하면 상한까지 늘어남",
+			downloadErrs: []error{downloadFailed},
+			campaigns:    []int64{1},
+			wantCounts:   []int{1, 2, 3, 4, 5},
+			wantWaits:    []time.Duration{800 * us, 1600 * us, 3200 * us, 4800 * us, 4800 * us},
+		},
+		{
+			name:         "해시 불일치도 연속 실패로 셈",
+			downloadErrs: []error{downloadFailed, hashMismatch},
+			campaigns:    []int64{1},
+			wantCounts:   []int{1, 2},
+			wantWaits:    []time.Duration{800 * us, 1600 * us},
+		},
+		{
+			name:         "성공하면 되돌아감",
+			downloadErrs: []error{downloadFailed, downloadFailed, nil, downloadFailed},
+			campaigns:    []int64{1},
+			wantCounts:   []int{1, 2, 1},
+			wantWaits:    []time.Duration{800 * us, 1600 * us, 800 * us},
+		},
+		{
+			name:         "캠페인이 바뀌면 되돌아감",
+			downloadErrs: []error{downloadFailed},
+			campaigns:    []int64{1, 1, 2},
+			wantCounts:   []int{1, 2, 1},
+			wantWaits:    []time.Duration{800 * us, 1600 * us, 800 * us},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			core, logs := observer.New(zap.WarnLevel)
+			dl := &fakeDownloader{errs: tt.downloadErrs}
+			ota := &fakeOTA{
+				registerResponses: []otaclient.RegisterResponse{{VehicleToken: "tok-1"}},
+				respondCheckIn: func(otaclient.CheckInRequest) otaclient.CheckInResponse {
+					return otaclient.CheckInResponse{UpdateTarget: true, CampaignID: pick(tt.campaigns, len(dl.calls))}
+				},
+				manifestResponses: manifestsFor(tt.campaigns),
+				onCheckIn: func(int) {
+					if logs.FilterMessage(message).Len() == len(tt.wantCounts) {
+						cancel()
+					}
+				},
+			}
+			// 다운로드에 성공해도 설치를 실패시켜 같은 캠페인을 다시 받게 한다.
+			inst := &fakeInstaller{errs: []error{errBoom}}
+			store := &fakeStore{load: state.Snapshot{VehicleID: "v1", Status: state.StatusIdle, CurrentVersion: "1.0.0"}}
+			m := machine.New(ota, dl, inst, store, &fakeSignatureVerifier{}, zap.New(core), testIdentity, "enroll-key",
+				fastCheckIn, machine.WithRandSource(fixedSource(0)), machine.WithRetryBackoffMax(6*time.Millisecond))
+
+			require.ErrorIs(t, runMachine(t, m, ctx, "1.0.0"), context.Canceled)
+
+			assertRetryLog(t, logs, message, tt.wantCounts, tt.wantWaits)
+		})
+	}
+}
+
+// 다운로드 재시도를 기다리는 동안에도 체크인은 정상 주기로 이어지고 실패 결과를
+// 보고한다. 캠페인이 바뀌거나 대상에서 빠지면 더 기다리지 않는다.
+func TestMachine_Run_DownloadBackoffDoesNotDelayCheckIns(t *testing.T) {
+	first := targetOf(1)
+	first.NextCheckInSeconds = 1
+	tests := []struct {
+		name          string
+		responses     []otaclient.CheckInResponse // 첫 체크인 뒤의 응답
+		wantDownloads []int64
+	}{
+		{name: "같은 캠페인이면 기다림", responses: []otaclient.CheckInResponse{targetOf(1)}, wantDownloads: []int64{1}},
+		{name: "캠페인이 바뀌면 바로 받음", responses: []otaclient.CheckInResponse{targetOf(1), targetOf(2), {}}, wantDownloads: []int64{1, 2}},
+		{name: "대상에서 빠졌다 돌아오면 바로 받음", responses: []otaclient.CheckInResponse{{}, targetOf(1), {}}, wantDownloads: []int64{1, 1}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// 가상 시계로 돌려 1초 안팎의 대기를 실제로 기다리지 않는다.
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				ota := &fakeOTA{
+					registerResponses: []otaclient.RegisterResponse{{VehicleToken: "tok-1"}},
+					checkInResponses:  append([]otaclient.CheckInResponse{first}, tt.responses...),
+					manifestResponses: manifestsFor(tt.wantDownloads),
+					onCheckIn: func(call int) {
+						if call == 3 {
+							cancel()
+						}
+					},
+				}
+				downloadFailed := &downloader.Error{Reason: downloader.FailureDownloadFailed, Err: errBoom}
+				dl := &fakeDownloader{errs: []error{downloadFailed, nil}}
+				store := &fakeStore{load: state.Snapshot{VehicleID: "v1", Status: state.StatusIdle, CurrentVersion: "1.0.0"}}
+				// 다운로드 대기는 1.2초, 다음 체크인은 0.8초로 골라 대기 중에 체크인하게 한다.
+				src := &sequenceSource{values: []uint64{math.MaxUint64, 0}}
+				m := machine.New(ota, dl, &fakeInstaller{errs: []error{errBoom}}, store, &fakeSignatureVerifier{}, nil, testIdentity, "enroll-key",
+					fastCheckIn, machine.WithRandSource(src))
+
+				require.ErrorIs(t, runMachine(t, m, ctx, "1.0.0"), context.Canceled)
+
+				assert.Equal(t, tt.wantDownloads, dl.calls)
+				require.Len(t, ota.checkInCalls, 4)
+				reported := ota.checkInCalls[1].LastUpdate
+				require.NotNil(t, reported)
+				assert.Equal(t, string(state.FailureDownloadFailed), reported.FailureReason)
+			})
+		})
+	}
+}
+
+// manifestsFor는 campaignIDs 순서대로 내려 줄 매니페스트를 만든다.
+func manifestsFor(campaignIDs []int64) []otaclient.Manifest {
+	manifests := make([]otaclient.Manifest, 0, len(campaignIDs))
+	for _, id := range campaignIDs {
+		manifests = append(manifests, otaclient.Manifest{CampaignID: id, TargetVersion: "1.1.0", DownloadURL: "https://cdn.example/firmware"})
+	}
+	return manifests
 }
 
 func assertRetryLog(t *testing.T, logs *observer.ObservedLogs, message string, counts []int, waits []time.Duration) {

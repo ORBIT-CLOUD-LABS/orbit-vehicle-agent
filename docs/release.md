@@ -54,6 +54,10 @@ git push origin v1.0.0
 
 체크인이나 매니페스트 요청이 연속으로 실패하면 기본 간격부터 시작해 실패할 때마다 대기를 두 배로 늘립니다. 매니페스트가 실패하면 재시도 시각이 지난 뒤의 체크인에서 매니페스트를 다시 요청합니다. 그동안 체크인은 정상 주기로 계속합니다.
 
+펌웨어 다운로드 실패(`DOWNLOAD_FAILED`, `HASH_MISMATCH`)에도 같은 방식과 상한을 적용합니다. 실패 결과는 다음 체크인에서 바로 보고하고, 같은 캠페인의 다음 다운로드만 재시도 시각이 지난 뒤의 체크인에서 시작합니다. 다운로드에 성공하거나, 캠페인이 바뀌거나, 업데이트 대상에서 빠지거나, 에이전트를 다시 시작하면 실패 횟수를 0으로 되돌립니다. 한 번의 시도 안에서 다른 Edge로 넘어가거나 같은 Edge에 다시 요청하는 간격은 바뀌지 않습니다.
+
+`DOWNLOAD_FAILED`로 끝나면 받던 파일을 남겨 다음 시도에서 `Range` 요청으로 이어받습니다(`download completed` 로그의 `resumedFrom`). 파일의 크기나 SHA-256이 맞지 않거나, 마지막으로 시도한 Edge의 `Content-Range` 응답이 요청한 범위와 다르거나, 캠페인이 바뀌거나, 업데이트 대상에서 빠지거나, 에이전트를 `IDLE`에서 다시 시작하면 남긴 파일을 지우고 처음부터 받습니다.
+
 설정 상한은 기본 300초이며, 환경 변수에 양의 정수(초)를 주면 바꿀 수 있습니다. 기본 요청 간격이 더 길면 그 간격을 실효 상한으로 사용합니다. `Retry-After`는 실효 상한까지 최소 대기 시간으로 반영합니다. 같은 `Retry-After`를 받은 차량들이 한꺼번에 재시도하지 않도록 그 위로 최대 20%의 jitter를 더하므로, 이때는 최종 대기가 실효 상한을 최대 20% 넘을 수 있습니다. 예를 들어 실효 상한이 300초일 때 `Retry-After`가 300초 이상이면 300~360초를 기다립니다.
 
 부하 시험에는 상한 설정값을 기록합니다. 재시도 로그의 `consecutive_failures`와 `next_wait`(초)에서 실패 횟수와 대기 시간을 확인할 수 있습니다.
@@ -76,7 +80,7 @@ git push origin v1.0.0
 | `update result reported` | 체크인으로 결과 보고 뒤 지움 | `report` | `campaignId`, `requestId` |
 
 `step` 은 로그가 나온 흐름 단계다 (orbit `docs/flow.md` §3). 값은 `register`·`check_in`·`manifest`·`download`·`verify`·`install`·`report` 이고,
-다음 주기에 재시도하는 Warn 로그(`check-in failed`, `fetch manifest failed` 등)와 다음 Edge로 넘어가는 Warn 로그(`switching download edge`: `edgeId`, `nextEdgeId`)에도 붙는다. 시작·종료·상태 저장 실패처럼 단계에 속하지 않는 로그에는 없다.
+다음 주기에 재시도하는 Warn 로그(`check-in failed`, `fetch manifest failed`, `download failed` 등)와 다음 Edge로 넘어가는 Warn 로그(`switching download edge`: `edgeId`, `nextEdgeId`)에도 붙는다. 시작·종료·상태 저장 실패처럼 단계에 속하지 않는 로그에는 없다.
 
 - `state changed`: `DOWNLOADING` 은 `download`, `INSTALLING` 은 `install`. 결과를 저장하며 `IDLE` 로 돌아가면 결과가 정해진 단계, 결과 없이 돌아가면(대상 아님, 같은 버전) 없다.
 - `update finished`: `DOWNLOAD_FAILED` 는 `download`, `HASH_MISMATCH`·`SIGNATURE_INVALID`·`DOWNGRADE_REJECTED` 는 `verify`, 성공과 `INSTALL_FAILED` 는 `install`.

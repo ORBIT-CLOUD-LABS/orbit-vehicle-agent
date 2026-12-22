@@ -91,6 +91,7 @@ type Machine struct {
 	// withCheckInsDuringUpdate가 체크인 goroutine을 기다린 뒤 제어를 돌려준다.
 	checkInRetry  retryBackoff
 	manifestRetry retryBackoff
+	downloadRetry downloadRetry
 	locator       Locator
 	// skipCheckInsDuringUpdate는 업데이트 중 체크인을 끈다. 체크인 순서를 정해
 	// 두고 검증하는 테스트만 쓴다 (export_test.go).
@@ -181,6 +182,7 @@ func (m *Machine) Run(ctx context.Context, initialVersion string) error {
 	m.loggedSignatureSkips = make(map[int64]struct{})
 	m.checkInRetry = retryBackoff{}
 	m.manifestRetry = retryBackoff{}
+	m.downloadRetry = downloadRetry{}
 
 	if err := m.registerAtStartup(ctx, m.snap.CurrentVersion); err != nil {
 		return fmt.Errorf("register vehicle: %w", err)
@@ -250,7 +252,11 @@ func (m *Machine) tick(ctx context.Context) time.Duration {
 	next := m.nextCheckIn(resp)
 	if !resp.UpdateTarget {
 		m.manifestRetry = retryBackoff{}
-	} else if !time.Now().Before(m.manifestRetry.next) {
+	}
+	if !resp.UpdateTarget || resp.CampaignID != m.downloadRetry.campaignID {
+		m.resetDownloadRetry(ctx)
+	}
+	if resp.UpdateTarget && m.canStartUpdate() {
 		m.withCheckInsDuringUpdate(ctx, next, func(ctx context.Context) {
 			m.performUpdate(ctx, resp.CampaignID, next)
 		})
@@ -270,8 +276,9 @@ func (m *Machine) nextCheckIn(resp otaclient.CheckInResponse) time.Duration {
 // performUpdate는 campaignID의 매니페스트를 받아 펌웨어를 다운로드·검증하고
 // 설치한다. DOWNLOADING/INSTALLING 전이는 해당 동작 전에 먼저 저장한다
 // (이슈 #12: "상태 전이는 다음 상태를 먼저 저장한 뒤 동작합니다"). 도중의
-// 실패는 결과로 기록하고 IDLE로 돌아간다. 일시적 실패는 상태를 바꾸지 않아
-// 매니페스트 대기 시간이 지난 뒤 다음 체크인 주기에 다시 시도한다.
+// 실패는 결과로 기록하고 IDLE로 돌아간다. 다운로드 실패가
+// 이어지면 다음 시도까지 대기를 늘린다. 매니페스트의 일시적 실패는 상태를 바꾸지
+// 않아 매니페스트 대기 시간이 지난 뒤 다음 체크인 주기에 다시 시도한다.
 func (m *Machine) performUpdate(ctx context.Context, campaignID int64, retryBase time.Duration) {
 	if rejection, rejected := m.snap.SignatureRejections[campaignID]; rejected &&
 		(rejection.MissingKeyID == "" || !m.verifier.HasKey(rejection.MissingKeyID)) {
@@ -313,9 +320,11 @@ func (m *Machine) performUpdate(ctx context.Context, campaignID int64, retryBase
 			m.retryManifest(ctx, retryBase, "refresh manifest failed, retrying next cycle", dlErr)
 			return
 		}
-		m.recordFailure(ctx, manifest.CampaignID, result.edgeID, downloadFailureReason(dlErr), dlErr.Error())
+		m.recordDownloadFailure(ctx, manifest.CampaignID, result.edgeID, dlErr)
+		m.retryDownload(ctx, manifest.CampaignID, retryBase, dlErr)
 		return
 	}
+	m.downloadRetry = downloadRetry{}
 
 	pending := &state.PendingUpdate{
 		CampaignID:    manifest.CampaignID,
@@ -419,6 +428,18 @@ func (m *Machine) recordFailure(ctx context.Context, campaignID int64, edgeID st
 	m.save(ctx, m.failedUpdate(campaignID, edgeID, reason, detail))
 }
 
+// recordDownloadFailure는 다운로드 실패를 저장하고 IDLE로 돌아간다. 다음 시도에서
+// 이어받을 수 있으면 부분 파일을 남긴다. 범위 응답이 틀린 서버에 같은 부분 파일로
+// 다시 요청하면 계속 실패하므로, 이때는 해시 불일치처럼 지우고 처음부터 받게 한다.
+func (m *Machine) recordDownloadFailure(ctx context.Context, campaignID int64, edgeID string, err error) {
+	reason := downloadFailureReason(err)
+	if reason != state.FailureDownloadFailed || errors.Is(err, downloader.ErrInvalidContentRange) {
+		m.recordFailure(ctx, campaignID, edgeID, reason, err.Error())
+		return
+	}
+	m.persist(ctx, m.failedUpdate(campaignID, edgeID, reason, err.Error()))
+}
+
 func (m *Machine) failedUpdate(campaignID int64, edgeID string, reason state.FailureReason, detail string) state.Snapshot {
 	next := m.snap
 	next.Status = state.StatusIdle
@@ -459,13 +480,27 @@ func (m *Machine) backToIdle(ctx context.Context) {
 	next.Status = state.StatusIdle
 	next.PendingUpdate = nil
 	m.save(ctx, next)
+	m.resetDownloadRetry(ctx)
 }
 
-// save는 snap을 저장하고, 성공했을 때만 머신의 현재 스냅샷으로 삼는다.
+// save는 snap을 persist로 저장하고, 업데이트가 끝나 IDLE로 돌아가는 저장에
+// 성공하면 다운로드 파일을 지운다.
+func (m *Machine) save(ctx context.Context, snap state.Snapshot) bool {
+	prev := m.snap
+	if !m.persist(ctx, snap) {
+		return false
+	}
+	if prev.Status != state.StatusIdle && snap.Status == state.StatusIdle {
+		m.clearDownloads(ctx)
+	}
+	return true
+}
+
+// persist는 snap을 저장하고, 성공했을 때만 머신의 현재 스냅샷으로 삼는다.
 // 실패하면 로그를 남기고 현재 스냅샷을 그대로 둔다. 그래서 호출자가 진행하던
 // 전이는 버려지고, 다음 주기에 마지막으로 저장된 상태부터 다시 시도한다.
-// 업데이트가 끝나 IDLE로 돌아가는 저장에 성공하면 다운로드 파일을 지운다.
-func (m *Machine) save(ctx context.Context, snap state.Snapshot) bool {
+// 다운로드 파일은 건드리지 않으므로, 이어받을 파일을 남길 때만 직접 부른다.
+func (m *Machine) persist(ctx context.Context, snap state.Snapshot) bool {
 	if err := m.store.Save(ctx, snap); err != nil {
 		m.logger.Warn("persist state failed, retrying next cycle", zap.Error(err))
 		return false
@@ -473,9 +508,6 @@ func (m *Machine) save(ctx context.Context, snap state.Snapshot) bool {
 	prev := m.snap
 	m.setSnap(snap)
 	m.logTransition(prev, snap)
-	if prev.Status != state.StatusIdle && snap.Status == state.StatusIdle {
-		m.clearDownloads(ctx)
-	}
 	return true
 }
 
@@ -495,8 +527,9 @@ func (m *Machine) setSnap(snap state.Snapshot) {
 }
 
 // clearDownloads는 다운로드 파일을 지워 차량에 설치된 펌웨어 하나만 남긴다.
-// 다운로드 파일은 INSTALLING에서 재개할 때만 다시 읽으므로, IDLE이 저장된
-// 뒤에는 업데이트의 성공·실패와 관계없이 필요 없다. IDLE을 저장하기 전에
+// 다 받은 파일은 INSTALLING에서 재개할 때만 다시 읽고, 받다 만 파일은 같은
+// 캠페인을 이어받을 때만 쓴다. 그래서 이어받을 파일이 아니면 IDLE이 저장된 뒤에
+// 지우고, 이어받을 파일은 필요 없어질 때 resetDownloadRetry가 지운다. IDLE을 저장하기 전에
 // 지우면, 저장에 실패해 INSTALLING에서 재개할 때 다시 검증할 파일이 없다.
 // 지우지 못해도 상태에는 영향이 없으므로 로그만 남긴다.
 func (m *Machine) clearDownloads(ctx context.Context) {
