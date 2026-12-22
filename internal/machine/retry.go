@@ -21,7 +21,13 @@ type retryBackoff struct {
 	next     time.Time
 }
 
-// WithRetryBackoffMax는 OTA 요청 실패 뒤 대기 시간의 상한을 정한다.
+// downloadRetry는 한 캠페인의 다운로드 연속 실패다. 캠페인이 바뀌면 새로 센다.
+type downloadRetry struct {
+	retryBackoff
+	campaignID int64
+}
+
+// WithRetryBackoffMax는 OTA 요청이나 펌웨어 다운로드 실패 뒤 대기 시간의 상한을 정한다.
 // 기본 요청 간격이 더 길면 그 간격을 상한으로 쓴다. 0 이하는 기본값(5분)을 사용한다.
 // Retry-After를 따를 때는 jitter를 더해 상한을 최대 20% 넘을 수 있다.
 func WithRetryBackoffMax(limit time.Duration) Option {
@@ -49,6 +55,22 @@ func (m *Machine) retryManifest(ctx context.Context, base time.Duration, message
 	if ctx.Err() == nil {
 		m.scheduleRetry(&m.manifestRetry, base, stepManifest, message, err)
 	}
+}
+
+// retryDownload는 campaignID의 다운로드 실패를 세고 다음 시도 시각을 늦춘다.
+// 종료 신호로 끊긴 다운로드는 실패로 세지 않는다.
+func (m *Machine) retryDownload(ctx context.Context, campaignID int64, base time.Duration, err error) {
+	if ctx.Err() != nil {
+		return
+	}
+	m.downloadRetry.campaignID = campaignID
+	m.scheduleRetry(&m.downloadRetry.retryBackoff, base, stepDownload, "download failed, retrying after backoff", err)
+}
+
+// canStartUpdate는 매니페스트와 다운로드의 재시도 대기가 모두 끝났는지 반환한다.
+func (m *Machine) canStartUpdate() bool {
+	now := time.Now()
+	return !now.Before(m.manifestRetry.next) && !now.Before(m.downloadRetry.next)
 }
 
 func (m *Machine) scheduleRetry(retry *retryBackoff, base time.Duration, at step, message string, err error) time.Duration {

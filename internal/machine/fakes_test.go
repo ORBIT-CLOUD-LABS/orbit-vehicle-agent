@@ -237,3 +237,16 @@ var errBoom = errors.New("boom")
 type fixedSource uint64
 
 func (s fixedSource) Uint64() uint64 { return uint64(s) }
+
+// sequenceSource는 정한 값을 순서대로 내고, 다 쓰면 마지막 값을 반복하는
+// rand.Source다. jitter를 뽑는 순서마다 다른 값을 줄 때 쓴다.
+type sequenceSource struct {
+	values []uint64
+	next   int
+}
+
+func (s *sequenceSource) Uint64() uint64 {
+	v := pick(s.values, s.next)
+	s.next++
+	return v
+}
