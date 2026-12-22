@@ -208,8 +208,8 @@ func TestMachine_Run_SuccessfulUpdateFlow(t *testing.T) {
 }
 
 // 다운로드 파일 정리 (#70): 시작할 때 IDLE이면 한 번, 업데이트가 끝나 IDLE을
-// 저장한 뒤 한 번 지운다. 결과가 성공이든 실패든 같고, 지우지 못해도 결과는
-// 그대로 둔다.
+// 저장한 뒤 한 번 지운다. 다운로드 실패면 이어받도록 남긴다 (#99). 지우지 못해도
+// 결과는 그대로 둔다.
 func TestMachine_Run_ClearsDownloadsAfterSavingIdle(t *testing.T) {
 	tests := []struct {
 		name             string
@@ -221,7 +221,8 @@ func TestMachine_Run_ClearsDownloadsAfterSavingIdle(t *testing.T) {
 	}{
 		{name: "설치 성공", wantResult: state.ResultSucceeded, wantClearedAfter: []int{0, 3}},
 		{name: "설치 실패", installErr: &installer.Error{Reason: installer.FailureInstallFailed, Err: errBoom}, wantResult: state.ResultFailed, wantClearedAfter: []int{0, 3}},
-		{name: "다운로드 실패", downloadErr: &downloader.Error{Reason: downloader.FailureDownloadFailed, Err: errBoom}, wantResult: state.ResultFailed, wantClearedAfter: []int{0, 2}},
+		{name: "다운로드 실패는 이어받도록 남김", downloadErr: &downloader.Error{Reason: downloader.FailureDownloadFailed, Err: errBoom}, wantResult: state.ResultFailed, wantClearedAfter: []int{0}},
+		{name: "해시 불일치", downloadErr: &downloader.Error{Reason: downloader.FailureHashMismatch, Err: errBoom}, wantResult: state.ResultFailed, wantClearedAfter: []int{0, 2}},
 		{name: "정리 실패는 경고만 남김", clearErr: errBoom, wantResult: state.ResultSucceeded, wantClearedAfter: []int{0, 3}},
 	}
 
