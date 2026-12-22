@@ -392,7 +392,7 @@ func TestMachine_Run_ResumeAfterManifestRefresh(t *testing.T) {
 	}{
 		{name: "같은 해시라면 이어받기", firmware: firmware, status: http.StatusPartialContent, wantOffset: offset},
 		{name: "해시가 바뀌면 처음부터 받기", firmware: "updated-image!", status: http.StatusOK},
-		{name: "다운로드 실패 후 IDLE 복귀 시 정리", firmware: firmware, status: http.StatusNotFound, wantOffset: offset},
+		{name: "다운로드 실패로 IDLE이 돼도 부분 파일 유지", firmware: firmware, status: http.StatusNotFound, wantOffset: offset},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -453,19 +453,105 @@ func TestMachine_Run_ResumeAfterManifestRefresh(t *testing.T) {
 			final, ok := store.lastSave()
 			require.True(t, ok)
 			assert.Equal(t, state.StatusIdle, final.Status)
-			assert.NoDirExists(t, filepath.Dir(dl.Path(1)))
 			require.Len(t, ota.checkInCalls, 2)
 			update := ota.checkInCalls[1].LastUpdate
 			require.NotNil(t, update)
 			completed := logs.FilterMessage("download completed").All()
 			if tt.status == http.StatusNotFound {
+				assert.FileExists(t, dl.Path(1)+".tmp")
 				assert.Empty(t, completed)
 				assert.Empty(t, inst.calls)
 				assert.Equal(t, string(state.FailureDownloadFailed), update.FailureReason)
 				return
 			}
+			assert.NoDirExists(t, filepath.Dir(dl.Path(1)))
 			assert.Equal(t, string(state.ResultSucceeded), update.Result)
 			assert.Len(t, inst.calls, 1)
+			require.Len(t, completed, 1)
+			assert.Equal(t, int64(tt.wantOffset), completed[0].ContextMap()["resumedFrom"])
+		})
+	}
+}
+
+// 다운로드 실패로 IDLE이 된 뒤 같은 캠페인을 다시 받으면 남은 부분부터 이어받고,
+// 캠페인이 바뀌거나 대상에서 빠지면 부분 파일을 지우고 처음부터 받는다.
+func TestMachine_Run_ResumeAfterDownloadFailure(t *testing.T) {
+	const firmware = "firmware-image"
+	const offset = 5
+	target := func(campaignID int64) otaclient.CheckInResponse {
+		return otaclient.CheckInResponse{UpdateTarget: true, CampaignID: campaignID}
+	}
+	tests := []struct {
+		name         string
+		responses    []otaclient.CheckInResponse // 실패 뒤 체크인 응답
+		wantCampaign int64
+		wantOffset   int
+	}{
+		{name: "같은 캠페인이면 이어받기", responses: []otaclient.CheckInResponse{target(1)}, wantCampaign: 1, wantOffset: offset},
+		{name: "캠페인이 바뀌면 처음부터 받기", responses: []otaclient.CheckInResponse{target(2)}, wantCampaign: 2},
+		{name: "대상에서 빠졌다 돌아오면 처음부터 받기", responses: []otaclient.CheckInResponse{{}, target(1)}, wantCampaign: 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dataDir := t.TempDir()
+			partial := filepath.Join(dataDir, "downloads", "1.bin.tmp")
+			var requests atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch requests.Add(1) {
+				case 1: // 받다가 끊긴다.
+					w.Header().Set("Content-Length", fmt.Sprint(len(firmware)))
+					_, _ = fmt.Fprint(w, firmware[:offset])
+				case 2: // 매니페스트를 새로 받은 뒤에도 실패해 DOWNLOAD_FAILED가 된다.
+					w.WriteHeader(http.StatusNotFound)
+				case 3:
+					if tt.wantOffset == 0 {
+						assert.Empty(t, r.Header.Get("Range"))
+						assert.NoFileExists(t, partial)
+						_, _ = fmt.Fprint(w, firmware)
+						return
+					}
+					assert.Equal(t, "bytes=5-", r.Header.Get("Range"))
+					w.Header().Set("Content-Range", "bytes 5-13/14")
+					w.WriteHeader(http.StatusPartialContent)
+					_, _ = fmt.Fprint(w, firmware[offset:])
+				default:
+					t.Error("unexpected download request")
+					w.WriteHeader(http.StatusInternalServerError)
+				}
+			}))
+			defer server.Close()
+
+			manifest := otaclient.Manifest{
+				CampaignID: 1, TargetVersion: "1.1.0", DownloadURL: server.URL,
+				FileSize: int64(len(firmware)), SHA256: fmt.Sprintf("%x", sha256.Sum256([]byte(firmware))),
+			}
+			last := manifest
+			last.CampaignID = tt.wantCampaign
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			ota := &fakeOTA{
+				registerResponses: []otaclient.RegisterResponse{{VehicleToken: "tok-1"}},
+				checkInResponses:  append([]otaclient.CheckInResponse{target(1)}, tt.responses...),
+				manifestResponses: []otaclient.Manifest{manifest, manifest, last},
+			}
+			ota.onCheckIn = func(call int) {
+				if update := ota.checkInAt(call).LastUpdate; update != nil && update.Result == string(state.ResultSucceeded) {
+					cancel()
+				}
+			}
+			dl := downloader.New(dataDir, server.Client())
+			store := &fakeStore{load: state.Snapshot{VehicleID: "v1", Status: state.StatusIdle, CurrentVersion: "1.0.0"}}
+			core, logs := observer.New(zap.InfoLevel)
+			m := machine.New(ota, dl, &fakeInstaller{}, store, &fakeSignatureVerifier{}, zap.New(core), testIdentity, "enroll-key", fastCheckIn)
+
+			require.ErrorIs(t, runMachine(t, m, ctx, "1.0.0"), context.Canceled)
+
+			assert.Equal(t, int32(3), requests.Load())
+			// 마지막 체크인에서 취소한 뒤 매니페스트를 한 번 더 요청할 수 있어 앞 3번만 본다.
+			require.GreaterOrEqual(t, len(ota.manifestCalls), 3)
+			assert.Equal(t, []int64{1, 1, tt.wantCampaign}, ota.manifestCalls[:3])
+			assert.NoDirExists(t, filepath.Dir(partial))
+			completed := logs.FilterMessage("download completed").All()
 			require.Len(t, completed, 1)
 			assert.Equal(t, int64(tt.wantOffset), completed[0].ContextMap()["resumedFrom"])
 		})

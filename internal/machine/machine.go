@@ -254,7 +254,7 @@ func (m *Machine) tick(ctx context.Context) time.Duration {
 		m.manifestRetry = retryBackoff{}
 	}
 	if !resp.UpdateTarget || resp.CampaignID != m.downloadRetry.campaignID {
-		m.downloadRetry = downloadRetry{}
+		m.resetDownloadRetry(ctx)
 	}
 	if resp.UpdateTarget && m.canStartUpdate() {
 		m.withCheckInsDuringUpdate(ctx, next, func(ctx context.Context) {
@@ -468,13 +468,14 @@ func (m *Machine) backToIdle(ctx context.Context) {
 	next.Status = state.StatusIdle
 	next.PendingUpdate = nil
 	m.save(ctx, next)
-	m.downloadRetry = downloadRetry{}
+	m.resetDownloadRetry(ctx)
 }
 
 // save는 snap을 저장하고, 성공했을 때만 머신의 현재 스냅샷으로 삼는다.
 // 실패하면 로그를 남기고 현재 스냅샷을 그대로 둔다. 그래서 호출자가 진행하던
 // 전이는 버려지고, 다음 주기에 마지막으로 저장된 상태부터 다시 시도한다.
 // 업데이트가 끝나 IDLE로 돌아가는 저장에 성공하면 다운로드 파일을 지운다.
+// 다운로드 실패면 다음 시도에서 이어받을 수 있게 남긴다.
 func (m *Machine) save(ctx context.Context, snap state.Snapshot) bool {
 	if err := m.store.Save(ctx, snap); err != nil {
 		m.logger.Warn("persist state failed, retrying next cycle", zap.Error(err))
@@ -483,10 +484,19 @@ func (m *Machine) save(ctx context.Context, snap state.Snapshot) bool {
 	prev := m.snap
 	m.setSnap(snap)
 	m.logTransition(prev, snap)
-	if prev.Status != state.StatusIdle && snap.Status == state.StatusIdle {
+	if prev.Status != state.StatusIdle && snap.Status == state.StatusIdle && !downloadFailed(prev, snap) {
 		m.clearDownloads(ctx)
 	}
 	return true
+}
+
+// downloadFailed는 prev에서 next로 넘어간 것이 다운로드 도중 실패해서인지
+// 반환한다. INSTALLING에서 받은 파일의 크기가 달라 DOWNLOAD_FAILED가 된 경우와,
+// 아직 보고하지 못한 이전 결과가 next에 남아 있는 경우는 제외한다.
+func downloadFailed(prev, next state.Snapshot) bool {
+	return prev.Status == state.StatusDownloading &&
+		next.LastUpdate != nil && next.LastUpdate != prev.LastUpdate &&
+		next.LastUpdate.FailureReason == state.FailureDownloadFailed
 }
 
 // setSnap은 snap을 머신의 현재 스냅샷으로 삼고, 업데이트 중 체크인 goroutine이
@@ -505,8 +515,9 @@ func (m *Machine) setSnap(snap state.Snapshot) {
 }
 
 // clearDownloads는 다운로드 파일을 지워 차량에 설치된 펌웨어 하나만 남긴다.
-// 다운로드 파일은 INSTALLING에서 재개할 때만 다시 읽으므로, IDLE이 저장된
-// 뒤에는 업데이트의 성공·실패와 관계없이 필요 없다. IDLE을 저장하기 전에
+// 다 받은 파일은 INSTALLING에서 재개할 때만 다시 읽고, 받다 만 파일은 같은
+// 캠페인을 이어받을 때만 쓴다. 그래서 다운로드 실패가 아니면 IDLE이 저장된 뒤에
+// 지우고, 다운로드 실패면 resetDownloadRetry가 지운다. IDLE을 저장하기 전에
 // 지우면, 저장에 실패해 INSTALLING에서 재개할 때 다시 검증할 파일이 없다.
 // 지우지 못해도 상태에는 영향이 없으므로 로그만 남긴다.
 func (m *Machine) clearDownloads(ctx context.Context) {

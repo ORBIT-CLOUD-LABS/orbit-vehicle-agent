@@ -67,6 +67,16 @@ func (m *Machine) retryDownload(ctx context.Context, campaignID int64, base time
 	m.scheduleRetry(&m.downloadRetry.retryBackoff, base, stepDownload, "download failed, retrying after backoff", err)
 }
 
+// resetDownloadRetry는 연속 실패를 지우고, 그 실패 뒤 이어받으려고 남긴 부분
+// 파일도 지운다. 캠페인이 바뀌거나 차량이 대상에서 빠졌을 때 쓴다.
+func (m *Machine) resetDownloadRetry(ctx context.Context) {
+	if m.downloadRetry.failures == 0 {
+		return
+	}
+	m.downloadRetry = downloadRetry{}
+	m.clearDownloads(ctx)
+}
+
 // canStartUpdate는 매니페스트와 다운로드의 재시도 대기가 모두 끝났는지 반환한다.
 func (m *Machine) canStartUpdate() bool {
 	now := time.Now()
