@@ -45,7 +45,7 @@
 - 로깅은 `go.uber.org/zap`을 쓴다 (기준 가이드와 같음).
 - `*zap.Logger`를 기본으로 쓰고, `SugaredLogger`는 쓰지 않는다.
 - 로거는 전역 변수(`zap.L()`, `zap.ReplaceGlobals`)로 쓰지 않고 생성자로 주입한다.
-- 구조화 필드의 키는 `snake_case`로 쓴다 (예: `zap.String("vehicle_id", id)`).
+- 구조화 필드의 키는 orbit-server 로그(`LogKeys`)와 같은 `camelCase`로 쓴다 (예: `zap.String("vehicleId", id)`). 두 로그를 같은 이름으로 찾기 위해서다. 재시도 로그의 `retry_attempt`, `consecutive_failures`, `next_wait`는 먼저 정해져 그대로 둔다. 메시지와 필드 목록은 [release.md](release.md#로그)에 있다.
 - 메시지는 소문자로 시작하고 마침표를 붙이지 않는다.
 
 ## 인터페이스
