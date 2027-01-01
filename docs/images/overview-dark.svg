@@ -1,0 +1,56 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 372" width="880" height="372" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Apple SD Gothic Neo','Noto Sans KR','Malgun Gothic',Pretendard,sans-serif" role="img" aria-label="Vehicle Agent 구조: OTA Server에 등록하고 주기적으로 체크인하며, 업데이트 대상이면 매니페스트를 받아 CDN Edge에서 펌웨어를 다운로드하고, 검증과 설치를 마친 뒤 다음 체크인에서 결과를 보고한다">
+<title>Vehicle Agent 구조: OTA Server에 등록하고 주기적으로 체크인하며, 업데이트 대상이면 매니페스트를 받아 CDN Edge에서 펌웨어를 다운로드하고, 검증과 설치를 마친 뒤 다음 체크인에서 결과를 보고한다</title>
+<rect x="200.75" y="0.75" width="478.5" height="370.5" rx="14" fill="#151b23" stroke="#3d444d" stroke-width="1.5"/>
+<text x="218" y="28" font-size="14" font-weight="700" fill="#f0f6fc" text-anchor="start">Vehicle Agent</text>
+<text x="662" y="28" font-size="11.5" font-weight="400" fill="#9198a1" text-anchor="end">Go</text>
+<rect x="0.75" y="44.75" width="136.5" height="290.5" rx="12" fill="#0d1117" stroke="#3d444d" stroke-width="1.5"/>
+<text x="69.0" y="187" font-size="14" font-weight="700" fill="#f0f6fc" text-anchor="middle">OTA Server</text>
+<text x="69.0" y="206" font-size="11.5" font-weight="400" fill="#9198a1" text-anchor="middle">대상 판정</text>
+<path d="M138.0 76.0L147.0 81.0L147.0 71.0Z" fill="#6ea8ff"/>
+<path d="M216.0 76.0L146.0 76.0" fill="none" stroke="#6ea8ff" stroke-width="2" stroke-linecap="round"/>
+<rect x="216.75" y="44.75" width="176.5" height="62.5" rx="12" fill="#0d1117" stroke="#6ea8ff" stroke-width="1.5"/>
+<text x="305.0" y="73" font-size="14" font-weight="700" fill="#f0f6fc" text-anchor="middle">등록</text>
+<text x="305.0" y="92" font-size="11.5" font-weight="400" fill="#9198a1" text-anchor="middle">등록 키로 차량 토큰 발급</text>
+<path d="M138.0 190.0L147.0 195.0L147.0 185.0Z" fill="#6ea8ff"/>
+<path d="M216.0 190.0L146.0 190.0" fill="none" stroke="#6ea8ff" stroke-width="2" stroke-linecap="round"/>
+<rect x="216.75" y="158.75" width="176.5" height="62.5" rx="12" fill="#0d1117" stroke="#6ea8ff" stroke-width="1.5"/>
+<text x="305.0" y="187" font-size="14" font-weight="700" fill="#f0f6fc" text-anchor="middle">체크인</text>
+<text x="305.0" y="206" font-size="11.5" font-weight="400" fill="#9198a1" text-anchor="middle">버전, 위치, 진행 상태</text>
+<path d="M138.0 304.0L147.0 309.0L147.0 299.0Z" fill="#6ea8ff"/>
+<path d="M216.0 304.0L146.0 304.0" fill="none" stroke="#6ea8ff" stroke-width="2" stroke-linecap="round"/>
+<rect x="216.75" y="272.75" width="176.5" height="62.5" rx="12" fill="#0d1117" stroke="#6ea8ff" stroke-width="1.5"/>
+<text x="305.0" y="301" font-size="14" font-weight="700" fill="#f0f6fc" text-anchor="middle">매니페스트 요청</text>
+<text x="305.0" y="320" font-size="11.5" font-weight="400" fill="#9198a1" text-anchor="middle">크기, SHA-256, URL, 서명</text>
+<path d="M305.0 158.0L300.0 149.0L310.0 149.0Z" fill="#7d8590"/>
+<path d="M305.0 108.0L305.0 150.0" fill="none" stroke="#7d8590" stroke-width="2" stroke-linecap="round"/>
+<path d="M305.0 272.0L300.0 263.0L310.0 263.0Z" fill="#7d8590"/>
+<path d="M305.0 222.0L305.0 264.0" fill="none" stroke="#7d8590" stroke-width="2" stroke-linecap="round"/>
+<text x="317.0" y="250.0" font-size="11.5" font-weight="500" fill="#9198a1" text-anchor="start">대상인 경우</text>
+<rect x="482.75" y="44.75" width="180.5" height="62.5" rx="12" fill="none" stroke="#7d8590" stroke-width="1.5" stroke-dasharray="5 5"/>
+<text x="573.0" y="73" font-size="13" font-weight="700" fill="#f0f6fc" text-anchor="middle">DATA_DIR</text>
+<text x="573.0" y="92" font-size="11.5" font-weight="400" fill="#9198a1" text-anchor="middle">상태 파일, 펌웨어 파일</text>
+<rect x="482.75" y="272.75" width="180.5" height="62.5" rx="12" fill="#0d1117" stroke="#5fcf9f" stroke-width="1.5"/>
+<text x="573.0" y="301" font-size="14" font-weight="700" fill="#f0f6fc" text-anchor="middle">다운로드</text>
+<text x="573.0" y="320" font-size="11.5" font-weight="400" fill="#9198a1" text-anchor="middle">이어받기, 예비 Edge 전환</text>
+<rect x="482.75" y="173.75" width="180.5" height="32.5" rx="10" fill="#0d1117" stroke="#5fcf9f" stroke-width="1.5"/>
+<text x="496" y="195" font-size="14" font-weight="700" fill="#f0f6fc" text-anchor="start">설치</text>
+<text x="650" y="194.5" font-size="11.5" font-weight="400" fill="#9198a1" text-anchor="end">임시 파일 후 교체</text>
+<rect x="482.75" y="223.25" width="180.5" height="32.5" rx="10" fill="#0d1117" stroke="#5fcf9f" stroke-width="1.5"/>
+<text x="496" y="244.5" font-size="14" font-weight="700" fill="#f0f6fc" text-anchor="start">검증</text>
+<text x="650" y="244.0" font-size="11.5" font-weight="400" fill="#9198a1" text-anchor="end">해시, 서명, 버전</text>
+<path d="M573.0 256.5L578.0 265.5L568.0 265.5Z" fill="#7d8590"/>
+<path d="M573.0 272.0L573.0 264.5" fill="none" stroke="#7d8590" stroke-width="2" stroke-linecap="round"/>
+<path d="M573.0 207.0L578.0 216.0L568.0 216.0Z" fill="#7d8590"/>
+<path d="M573.0 222.5L573.0 215.0" fill="none" stroke="#7d8590" stroke-width="2" stroke-linecap="round"/>
+<path d="M482.0 304.0L473.0 299.0L473.0 309.0Z" fill="#7d8590"/>
+<path d="M394.0 304.0L474.0 304.0" fill="none" stroke="#7d8590" stroke-width="2" stroke-linecap="round"/>
+<path d="M394.0 190.0L403.0 195.0L403.0 185.0Z" fill="#7d8590"/>
+<path d="M482.0 190.0L402.0 190.0" fill="none" stroke="#7d8590" stroke-width="2" stroke-linecap="round"/>
+<text x="438.0" y="181" font-size="11.5" font-weight="500" fill="#9198a1" text-anchor="middle">결과 보고</text>
+<rect x="742.75" y="272.75" width="136.5" height="62.5" rx="12" fill="#0d1117" stroke="#3d444d" stroke-width="1.5"/>
+<text x="811.0" y="301" font-size="14" font-weight="700" fill="#f0f6fc" text-anchor="middle">CDN Edge</text>
+<text x="811.0" y="320" font-size="11.5" font-weight="400" fill="#9198a1" text-anchor="middle">가까운 순서로 시도</text>
+<path d="M664.0 304.0L673.0 309.0L673.0 299.0Z" fill="#5fcf9f"/>
+<path d="M742.0 304.0L672.0 304.0" fill="none" stroke="#5fcf9f" stroke-width="2" stroke-linecap="round"/>
+<text x="711.0" y="295" font-size="11.5" font-weight="500" fill="#9198a1" text-anchor="middle">펌웨어</text>
+</svg>
